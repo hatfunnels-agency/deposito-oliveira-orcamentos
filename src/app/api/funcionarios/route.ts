@@ -3,7 +3,7 @@ import { supabaseAdmin } from '@/lib/supabase';
 import { exigirAdmin } from '@/lib/auth-admin';
 import { DIAS_AVISO_VALIDADE } from '@/lib/documentos-funcionario';
 import {
-  brutoDoPeriodo, camposFuncionario, diasEntre, encargosMensais, hojeSP, proximoPeriodo, somarDias, tempoDeCasa,
+  brutoDoPeriodo, camposFuncionario, descontoFaltas, diasEntre, encargosMensais, hojeSP, proximoPeriodo, somarDias, tempoDeCasa,
 } from '@/lib/folha';
 
 /**
@@ -40,7 +40,7 @@ export async function GET(request: NextRequest) {
     const incluirInativos = request.nextUrl.searchParams.get('inativos') === '1';
     const q = supabaseAdmin.from('funcionarios').select('*').order('nome');
 
-    const [{ data: funcs, error }, { data: vales }, { data: pags }, { data: docs }] = await Promise.all([
+    const [{ data: funcs, error }, { data: vales }, { data: pags }, { data: docs }, { data: faltas }] = await Promise.all([
       q,
       supabaseAdmin
         .from('funcionario_vales')
@@ -55,6 +55,11 @@ export async function GET(request: NextRequest) {
       supabaseAdmin
         .from('funcionario_documentos')
         .select('funcionario_id, tipo, validade'),
+      supabaseAdmin
+        .from('funcionario_faltas')
+        .select('id, funcionario_id, data, tipo, desconta_dsr, descricao')
+        .is('pagamento_id', null)
+        .order('data'),
     ]);
     if (error) throw error;
 
@@ -68,6 +73,10 @@ export async function GET(request: NextRequest) {
         .filter(v => v.funcionario_id === f.id)
         .map(v => ({ ...v, valor: Number(v.valor) }));
       const totalVales = valesAbertos.reduce((a, v) => a + v.valor, 0);
+      // Faltas em aberto: as ate o fim do periodo entram no proximo
+      // pagamento; as depois ficam pro seguinte.
+      const faltasAbertas = (faltas || []).filter(x => x.funcionario_id === f.id);
+      const desconto = descontoFaltas(base.salario_mensal, faltasAbertas.filter(x => x.data <= periodo.fim));
       return {
         ...base,
         proximo: {
@@ -77,11 +86,14 @@ export async function GET(request: NextRequest) {
           dias: bruto.dias,
           dias_periodo: bruto.diasPeriodo,
           total_vales: Math.round(totalVales * 100) / 100,
-          a_receber: Math.round((bruto.valor - totalVales) * 100) / 100,
+          total_faltas: desconto.total,
+          dias_falta: desconto.dias,
+          a_receber: Math.round((bruto.valor - totalVales - desconto.total) * 100) / 100,
           atrasado: periodo.pagamento < hoje,
           dias_ate: diasEntre(hoje, periodo.pagamento),
         },
         vales_abertos: valesAbertos,
+        faltas_abertas: faltasAbertas,
         ultimo_pagamento: ultimo ? { pago_em: ultimo.pago_em, valor_liquido: Number(ultimo.valor_liquido) } : null,
         documentos: resumoDocumentos((docs || []).filter(d => d.funcionario_id === f.id), hoje),
         // Tempo de casa conta da admissao; o proximo vencimento de ferias, do
