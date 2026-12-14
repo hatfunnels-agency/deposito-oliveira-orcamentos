@@ -73,6 +73,16 @@ export async function POST(request: NextRequest) {
                 { status: 400 },
               );
       }
+      // Sem telefone so venda paga na hora (ou orcamento). Fiado vai pro
+      // cadastro unico e some no meio das outras vendas: deposito/revendedor
+      // que compra a prazo precisa de cadastro proprio (14/12/2026).
+      if (semTelefoneReal && status && status !== 'orcamento'
+          && !(pagamento_inicial && Number(pagamento_inicial.valor) >= Number(total) - 0.01)) {
+              return NextResponse.json(
+                { error: 'Venda sem telefone só com pagamento na hora. Cliente que compra fiado (ex.: outro depósito) precisa de cadastro próprio com telefone.' },
+                { status: 400 },
+              );
+      }
       // Nome digitado na venda de balcao nao sobrescreve o cadastro unico:
       // vai pra observacao do pedido.
       let observacoesFinal: string | null = observacoes || null;

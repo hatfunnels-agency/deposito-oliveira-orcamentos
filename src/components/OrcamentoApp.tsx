@@ -950,6 +950,9 @@ export default function OrcamentoApp() {  // Auth state
   const [buscaProdutoForm, setBuscaProdutoForm] = useState('');
   const [clienteBuscandoNum, setClienteBuscandoNum] = useState(false);
   const [clienteEncontrado, setClienteEncontrado] = useState<{id:string;nome:string;telefone:string;endereco:string|null;bairro:string|null;cidade:string|null;estado:string|null;cep:string|null;numero:string|null;complemento:string|null;recebedor:string|null}|null>(null);
+  // Cadastro unico de balcao (telefone pdv-): so venda paga na hora. Fiado e
+  // deposito revendedor sempre tem cadastro proprio (14/12/2026).
+  const ehConsumidorBalcao = (clienteEncontrado?.telefone || whatsappCliente || '').startsWith('pdv-');
   const [mostrarNotasColapsado, setMostrarNotasColapsado] = useState(false);
   // Feature 5 - Edit motorista
   const [editandoMotoristaId, setEditandoMotoristaId] = useState<string | null>(null);
@@ -4340,7 +4343,7 @@ export default function OrcamentoApp() {  // Auth state
                           {abrindoBalcao ? 'Abrindo…' : '🏪 Balcão sem telefone'}
                         </button>
                       </div>
-                      <p className="text-[11px] text-gray-400 mt-1">Peça o telefone: é ele que traz o cliente de volta. Sem telefone, a venda vai para o cadastro único &quot;Consumidor balcão&quot;.</p>
+                      <p className="text-[11px] text-gray-400 mt-1">Peça o telefone: é ele que traz o cliente de volta. &quot;Balcão sem telefone&quot; é só para quem <b>paga na hora</b>. Depósito ou cliente que compra fiado sempre tem cadastro próprio.</p>
                     </div>
                   )}
                 </div>
@@ -4819,6 +4822,8 @@ export default function OrcamentoApp() {  // Auth state
                           {salvandoOrcamento ? 'Salvando...' : '🏪 Retira agora'}
                         </button>
                         <p className="text-[11px] text-gray-500 mt-1 mb-3 leading-snug">Cliente paga e leva na hora. O pedido já fica como retirado e baixa o estoque.</p>
+                        {!ehConsumidorBalcao ? (
+                        <>
                         <button onClick={() => {
                             if (!window.confirm('Confirmar a VENDA para retirar depois?\n\nO pedido vai para Retirada Pendente e o estoque é baixado. Quando o cliente buscar, registre a retirada na ficha dele.\n\nSe o cliente ainda não fechou, cancele e use "Salvar orçamento".')) return;
                             salvarEGerarOrcamento('retirada_pendente');
@@ -4828,6 +4833,10 @@ export default function OrcamentoApp() {  // Auth state
                           📦 Retira depois
                         </button>
                         <p className="text-[11px] text-gray-500 mt-1 leading-snug">Vai para Retirada Pendente e baixa o estoque. A retirada é registrada depois, na ficha do cliente.</p>
+                        </>
+                        ) : (
+                          <p className="text-[11px] text-amber-700 leading-snug">Consumidor balcão só compra pagando na hora. Para retirar depois ou pagar depois, cadastre o cliente com telefone.</p>
+                        )}
                       </>
                     ) : (
                       <>
@@ -6769,7 +6778,7 @@ export default function OrcamentoApp() {  // Auth state
                 <select value={balcaoStatusPagamento} onChange={e => setBalcaoStatusPagamento(e.target.value as 'pago' | 'pendente')}
                   className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#F7941D] bg-white">
                   <option value="pago">✅ Pago agora</option>
-                  <option value="pendente">⏳ Vai pagar depois</option>
+                  {!ehConsumidorBalcao && <option value="pendente">⏳ Vai pagar depois</option>}
                 </select>
               </div>
               <div>
