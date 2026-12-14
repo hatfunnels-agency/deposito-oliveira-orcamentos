@@ -4,6 +4,7 @@ import { aplicarTagObraAtiva } from '@/lib/cliente-tags-server';
 import { aplicarBaixaItem, ehCommitted } from '@/lib/estoque-baixa';
 import { criarEnderecoCliente } from '@/lib/enderecos';
 import { buscaTelefoneExtras, clienteIdPorTelefoneExtra } from '@/lib/telefones';
+import { ehSemTelefone, ehNomeGenerico, obterConsumidorBalcao } from '@/lib/consumidor-balcao';
 
 export async function POST(request: NextRequest) {
     try {
@@ -51,8 +52,10 @@ export async function POST(request: NextRequest) {
                       );
       }
 
-      // Upsert cliente. Telefone e opcional (PDV/venda balcao). Quando vazio, gera placeholder
-      // unico para nao quebrar UNIQUE constraint do banco e nao deduplicar com outros walk-ins.
+      // Upsert cliente. Telefone e opcional (venda de balcao). Sem telefone
+      // (vazio, so zeros ou placeholder pdv-) a venda vai pro cadastro unico
+      // "Consumidor balcão" em vez de criar um cliente novo a cada venda
+      // (dez/2026: eram 368 cadastros "Cliente balcão" sem recompra possivel).
       //
       // Step 4 Tarefa 4: campos de endereco (cep/endereco/numero/
       // complemento) NAO sao mais escritos no upsert do cliente — eles
@@ -63,9 +66,27 @@ export async function POST(request: NextRequest) {
       // seguranca. Recebedor permanece no clientes.* como atributo per-
       // cliente (nao e endereco). Os campos legacy continuam aceitos no
       // body durante o deploy gap mas sao ignorados aqui.
-      const telefoneLimpo = cliente_telefone && String(cliente_telefone).replace(/\D/g, '').length > 0
-        ? String(cliente_telefone).replace(/\D/g, '')
-        : `pdv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const semTelefoneReal = ehSemTelefone(cliente_telefone);
+      if (semTelefoneReal && tipo_entrega === 'entrega') {
+              return NextResponse.json(
+                { error: 'Entrega precisa de cliente com telefone. Cadastre o telefone do cliente.' },
+                { status: 400 },
+              );
+      }
+      // Nome digitado na venda de balcao nao sobrescreve o cadastro unico:
+      // vai pra observacao do pedido.
+      let observacoesFinal: string | null = observacoes || null;
+      if (semTelefoneReal && !ehNomeGenerico(cliente_nome)) {
+              observacoesFinal = [`Cliente: ${String(cliente_nome).trim()}`, observacoesFinal].filter(Boolean).join('\n');
+      }
+      let cliente: { id: string } | null = null;
+      let clienteError: unknown = null;
+      if (semTelefoneReal) {
+              const balcao = await obterConsumidorBalcao();
+              if (balcao) cliente = { id: balcao.id };
+              else clienteError = 'consumidor balcao indisponivel';
+      } else {
+      const telefoneLimpo = String(cliente_telefone).replace(/\D/g, '');
           const clienteData: Record<string, unknown> = {
                   nome: cliente_nome,
                   telefone: telefoneLimpo,
@@ -77,7 +98,7 @@ export async function POST(request: NextRequest) {
       // de criar um duplicado pelo upsert, que so olha o principal.
       const idPorExtra = await clienteIdPorTelefoneExtra(telefoneLimpo);
       const { telefone: _principal, ...semTelefone } = clienteData;
-      const { data: cliente, error: clienteError } = idPorExtra
+      const r = idPorExtra
             ? await supabaseAdmin
                 .from('clientes')
                 .update(semTelefone)
@@ -89,8 +110,11 @@ export async function POST(request: NextRequest) {
                 .upsert(clienteData, { onConflict: 'telefone', ignoreDuplicates: false })
                 .select('id')
                 .single();
+      cliente = r.data as { id: string } | null;
+      clienteError = r.error;
+      }
 
-      if (clienteError) {
+      if (clienteError || !cliente) {
               console.error('Erro ao criar/atualizar cliente:', clienteError);
               return NextResponse.json({ error: 'Erro ao salvar cliente' }, { status: 500 });
       }
@@ -152,7 +176,7 @@ export async function POST(request: NextRequest) {
               subtotal,
               total,
               status: status || 'orcamento',
-              observacoes: observacoes || null,
+              observacoes: observacoesFinal,
               fonte: fonte || 'interface',
               desconto_percentual: typeof desconto_percentual === 'number' ? desconto_percentual : 0,
               desconto_valor: typeof desconto_valor === 'number' ? desconto_valor : 0,

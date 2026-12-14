@@ -5,6 +5,7 @@ import { aplicarBaixaItem, ehCommitted, reverterBaixaItem } from '@/lib/estoque-
 import { aplicarBaixaFerro, reverterBaixaFerro } from '@/lib/baixa-ferro';
 import { criarEnderecoCliente, CAMPOS_ENDERECO } from '@/lib/enderecos';
 import { clienteIdPorTelefoneExtra } from '@/lib/telefones';
+import { ehSemTelefone } from '@/lib/consumidor-balcao';
 
 export async function GET(
     request: NextRequest,
@@ -128,7 +129,9 @@ export async function PATCH(
       // upsert cair em outro cliente (novo ou ja existente), e o endereco
       // do pedido precisa ser validado/vinculado contra esse cliente final.
       let clienteIdNovo: string | null = null;
-      if (cliente_nome && cliente_telefone) {
+      // Sem telefone de verdade (balcao/placeholder pdv-): mantem o cliente do
+      // pedido como esta. O upsert caia num cadastro de telefone vazio.
+      if (cliente_nome && cliente_telefone && !ehSemTelefone(cliente_telefone)) {
               const telefoneLimpo = cliente_telefone.replace(/\D/g, '');
               const clienteData: Record<string, unknown> = {
                         nome: cliente_nome,
