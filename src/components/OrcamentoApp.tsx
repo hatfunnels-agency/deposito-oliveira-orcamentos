@@ -957,16 +957,14 @@ export default function OrcamentoApp() {  // Auth state
   const [editandoMotoristaVeiculo, setEditandoMotoristaVeiculo] = useState('');
   const [editandoMotoristaTelefone, setEditandoMotoristaTelefone] = useState('');
 
-  // PDV (Venda Rapida) - fluxo simplificado de balcao
-  const [mostrarPDV, setMostrarPDV] = useState(false);
-  const [pdvNome, setPdvNome] = useState('');
-  const [pdvTelefone, setPdvTelefone] = useState('');
-  const [pdvItens, setPdvItens] = useState<Array<{ produto: Produto; quantidade: number; preco_custom?: number }>>([]);
-  const [pdvStatusPagamento, setPdvStatusPagamento] = useState<'pago' | 'pendente'>('pago');
-  const [pdvFormaPagamento, setPdvFormaPagamento] = useState<'pix' | 'dinheiro' | 'debito' | 'credito'>('pix');
-  const [pdvParcelas, setPdvParcelas] = useState<number | null>(null);
-  const [pdvBusca, setPdvBusca] = useState('');
-  const [salvandoPDV, setSalvandoPDV] = useState(false);
+  // Retira agora (balcao, dez/2026): substitui o antigo PDV/Venda Rapida.
+  // O carrinho e o mesmo do orcamento; aqui so o recebimento. O pedido nasce
+  // completo (cliente levou), com o pagamento registrado.
+  const [mostrarRetiraAgora, setMostrarRetiraAgora] = useState(false);
+  const [balcaoStatusPagamento, setBalcaoStatusPagamento] = useState<'pago' | 'pendente'>('pago');
+  const [balcaoFormaPagamento, setBalcaoFormaPagamento] = useState<'pix' | 'dinheiro' | 'debito' | 'credito'>('pix');
+  const [balcaoParcelas, setBalcaoParcelas] = useState<number | null>(null);
+  const [abrindoBalcao, setAbrindoBalcao] = useState(false);
 
   // Entregas parciais
   const [entregasParciais, setEntregasParciais] = useState<EntregaParcial[]>([]);
@@ -1745,7 +1743,8 @@ export default function OrcamentoApp() {  // Auth state
   // statusForcado: "Salvar e confirmar venda" do painel lateral — o cliente ja
   // fechou, entao salva direto como Entrega/Retirada Pendente sem passar
   // pelo orcamento.
-  const salvarEGerarOrcamento = async (statusForcado?: string) => {
+  // extra: campos que sobrescrevem o payload (Retira agora manda pagamento_inicial).
+  const salvarEGerarOrcamento = async (statusForcado?: string, extra?: Record<string, unknown>) => {
     const statusBase = statusForcado || statusPedidoForm || 'orcamento';
     // Pedido confirmado que mudou de retirada pra entrega (ou o contrario):
     // o status pendente acompanha — mesma regra do servidor.
@@ -1830,6 +1829,7 @@ export default function OrcamentoApp() {  // Auth state
           // laje. Backend persiste em laje_detalhes e imprime pra fabrica.
           ...(i.laje_detalhes ? { laje_detalhes: i.laje_detalhes } : {}),
         })),
+        ...(extra || {}),
       };
 
       // Resolve endereco do orcamento (Step 4 Tarefa 3):
@@ -2653,65 +2653,54 @@ export default function OrcamentoApp() {  // Auth state
     } catch { alert('Erro de conexao'); }
   };
 
-  const finalizarVendaPDV = async () => {
-    if (!pdvNome.trim()) { alert('Informe o nome do cliente'); return; }
-    if (pdvItens.length === 0) { alert('Adicione pelo menos um produto'); return; }
-    if (pdvStatusPagamento === 'pago' && pdvFormaPagamento === 'credito' && !pdvParcelas) { alert('Informe o número de parcelas'); return; }
-    setSalvandoPDV(true);
+  // Venda de balcao sem telefone: usa o cadastro unico "Consumidor balcão"
+  // (o servidor cria na primeira vez) em vez de um cliente novo por venda.
+  const usarConsumidorBalcao = async () => {
+    setAbrindoBalcao(true);
     try {
-      const subtotal = pdvItens.reduce((s, i) => s + (i.preco_custom ?? i.produto.preco) * i.quantidade, 0);
-      const payload = {
-        cliente_nome: pdvNome.trim(),
-        cliente_telefone: pdvTelefone.replace(/\D/g, '') || '',
-        tipo_entrega: 'retirada',
-        valor_frete: 0,
-        subtotal,
-        total: subtotal,
-        status: 'retirada_pendente',
-        // Venda no balcao paga na hora: o dinheiro vira uma linha em
-        // `pagamentos`, e o status_pagamento sai disso. Nao existe mais
-        // pedido "nascer pago" sem pagamento registrado.
-        pagamento_inicial:
-          pdvStatusPagamento === 'pago'
-            ? {
-                valor: subtotal,
-                metodo: pdvFormaPagamento || 'outro',
-                ...(pdvFormaPagamento === 'credito' ? { parcelas: pdvParcelas, parcelas_informadas: true } : {}),
-              }
-            : undefined,
-        forma_pagamento: pdvFormaPagamento,
-        fonte: 'pdv',
-        criado_por: user?.id ?? null,
-        itens: pdvItens.map(i => ({
-          produto_id: i.produto.id,
-          produto_nome: i.produto.nome,
-          quantidade: i.quantidade,
-          unidade: i.produto.unidade,
-          preco_unitario: i.preco_custom ?? i.produto.preco,
-          preco_custo: i.produto.preco_custo || 0,
-        })),
-      };
-      const res = await fetch('/api/orcamentos', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        cache: 'no-store',
-      });
-      const data = await res.json();
-      if (!res.ok || data.error) {
-        alert(data.error || 'Erro ao finalizar venda');
-      } else {
-        setMostrarPDV(false);
-        setPdvNome(''); setPdvTelefone(''); setPdvItens([]); setPdvBusca('');
-        carregarHistorico();
-        // Abre detalhe completo da venda recem-criada
-        if (data.id) abrirDetalhe(data.id);
-      }
+      const r = await fetch('/api/clientes/balcao', { cache: 'no-store' });
+      const cli = await r.json().catch(() => ({}));
+      if (!r.ok || cli?.error || !cli?.id) throw new Error(cli?.error || `HTTP ${r.status}`);
+      setBuscaClienteForm('');
+      setResultadosClienteForm([]);
+      setModoNovoCliente(false);
+      setTipoEntrega('retirada');
+      await aplicarClienteEncontrado(cli);
     } catch (e) {
-      console.error('Erro PDV', e);
-      alert('Erro ao finalizar venda.');
+      console.error('Erro ao abrir consumidor balcão', e);
+      alert('Não foi possível usar o cadastro de balcão. Tente de novo.');
     }
-    setSalvandoPDV(false);
+    setAbrindoBalcao(false);
+  };
+
+  const abrirRetiraAgora = () => {
+    const f = formaPagamentoForm;
+    setBalcaoFormaPagamento(f === 'dinheiro' || f === 'debito' || f === 'credito' || f === 'pix' ? f : 'pix');
+    setBalcaoStatusPagamento('pago');
+    setBalcaoParcelas(null);
+    setMostrarRetiraAgora(true);
+  };
+
+  // Retira agora: salva o carrinho direto como completo (baixa o estoque no
+  // servidor) e registra o pagamento do ato, como o antigo PDV fazia.
+  const finalizarRetiraAgora = async () => {
+    if (balcaoStatusPagamento === 'pago' && balcaoFormaPagamento === 'credito' && !balcaoParcelas) { alert('Informe o número de parcelas'); return; }
+    await salvarEGerarOrcamento('completo', {
+      forma_pagamento: balcaoFormaPagamento,
+      // Venda de balcao continua marcada como 'pdv' pros relatorios, a menos
+      // que a atendente tenha escolhido a origem do cliente.
+      fonte: fonteVenda || 'pdv',
+      ...(balcaoStatusPagamento === 'pago'
+        ? {
+            pagamento_inicial: {
+              valor: totalFinal,
+              metodo: balcaoFormaPagamento,
+              ...(balcaoFormaPagamento === 'credito' ? { parcelas: balcaoParcelas, parcelas_informadas: true } : {}),
+            },
+          }
+        : {}),
+    });
+    setMostrarRetiraAgora(false);
   };
 
   // Quanto de cada item ainda nao esta entregue nem programado em outra viagem.
@@ -4075,12 +4064,6 @@ export default function OrcamentoApp() {  // Auth state
               >
                 <span>&#x1FAB5;</span> Calculadora de Madeira
               </button>
-              <button
-                onClick={() => { setPdvNome(''); setPdvTelefone(''); setPdvItens([]); setPdvStatusPagamento('pago'); setPdvFormaPagamento('pix'); setPdvParcelas(null); setPdvBusca(''); setMostrarPDV(true); }}
-                className="flex items-center gap-2 px-4 py-2 bg-[#F7941D] text-white rounded-lg hover:bg-[#E8850A] transition-colors font-medium text-sm"
-              >
-                <span>&#x1F3EA;</span> Venda Rápida
-              </button>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4 pb-8">
               {produtosFiltrados.map(produto => {
@@ -4349,9 +4332,15 @@ export default function OrcamentoApp() {  // Auth state
                       {buscaClienteForm.trim().length >= 2 && !buscandoClienteForm && resultadosClienteForm.length === 0 && (
                         <p className="text-xs text-gray-500 mt-1.5">Nenhum cliente encontrado.</p>
                       )}
-                      <button onClick={iniciarClienteNovo} className="mt-2 text-sm font-semibold text-[#F7941D] hover:underline">
-                        + Cadastrar novo cliente{buscaClienteForm.trim() ? ` "${buscaClienteForm.trim()}"` : ''}
-                      </button>
+                      <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1">
+                        <button onClick={iniciarClienteNovo} className="text-sm font-semibold text-[#F7941D] hover:underline">
+                          + Cadastrar novo cliente{buscaClienteForm.trim() ? ` "${buscaClienteForm.trim()}"` : ''}
+                        </button>
+                        <button onClick={usarConsumidorBalcao} disabled={abrindoBalcao} className="text-sm font-medium text-gray-600 hover:underline disabled:opacity-50">
+                          {abrindoBalcao ? 'Abrindo…' : '🏪 Balcão sem telefone'}
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-gray-400 mt-1">Peça o telefone: é ele que traz o cliente de volta. Sem telefone, a venda vai para o cadastro único &quot;Consumidor balcão&quot;.</p>
                     </div>
                   )}
                 </div>
@@ -4822,6 +4811,26 @@ export default function OrcamentoApp() {  // Auth state
                     <div className="my-4 border-t-2 border-dashed border-gray-200" />
 
                     <p className="text-[11px] font-semibold uppercase tracking-wide text-green-700 mb-1">Cliente fechou a compra</p>
+                    {tipoEntrega === 'retirada' && !editandoId ? (
+                      <>
+                        <button onClick={abrirRetiraAgora}
+                          disabled={salvandoOrcamento || itens.length === 0}
+                          className="w-full bg-green-600 text-white py-3 px-2 rounded-xl font-bold hover:bg-green-700 transition shadow disabled:opacity-60">
+                          {salvandoOrcamento ? 'Salvando...' : '🏪 Retira agora'}
+                        </button>
+                        <p className="text-[11px] text-gray-500 mt-1 mb-3 leading-snug">Cliente paga e leva na hora. O pedido já fica como retirado e baixa o estoque.</p>
+                        <button onClick={() => {
+                            if (!window.confirm('Confirmar a VENDA para retirar depois?\n\nO pedido vai para Retirada Pendente e o estoque é baixado. Quando o cliente buscar, registre a retirada na ficha dele.\n\nSe o cliente ainda não fechou, cancele e use "Salvar orçamento".')) return;
+                            salvarEGerarOrcamento('retirada_pendente');
+                          }}
+                          disabled={salvandoOrcamento || itens.length === 0}
+                          className="w-full bg-white border-2 border-green-600 text-green-700 py-2.5 px-2 rounded-xl font-bold hover:bg-green-50 transition disabled:opacity-60">
+                          📦 Retira depois
+                        </button>
+                        <p className="text-[11px] text-gray-500 mt-1 leading-snug">Vai para Retirada Pendente e baixa o estoque. A retirada é registrada depois, na ficha do cliente.</p>
+                      </>
+                    ) : (
+                      <>
                     <button onClick={() => {
                         const destino = tipoEntrega === 'entrega' ? 'Entrega Pendente' : 'Retirada Pendente';
                         if (!window.confirm(`Confirmar a VENDA?\n\nO pedido vai para ${destino} e o estoque é baixado.\n\nSe o cliente ainda não fechou, cancele e use "Salvar orçamento".`)) return;
@@ -4832,6 +4841,8 @@ export default function OrcamentoApp() {  // Auth state
                       {salvandoOrcamento ? 'Salvando...' : tipoEntrega === 'entrega' ? '✅ Confirmar venda (entrega)' : '✅ Confirmar venda (retirada)'}
                     </button>
                     <p className="text-[11px] text-gray-500 mt-1 leading-snug">Vai direto para {tipoEntrega === 'entrega' ? 'Entrega' : 'Retirada'} Pendente e baixa o estoque.</p>
+                      </>
+                    )}
                   </>
                 ) : (
                   <button onClick={() => salvarEGerarOrcamento()} disabled={salvandoOrcamento || !enderecoResolvido || itens.length === 0}
@@ -6743,144 +6754,60 @@ export default function OrcamentoApp() {  // Auth state
         </div>
       )}
 
-      {/* Modal PDV — Venda Rápida (balcão) */}
-      {mostrarPDV && (() => {
-        const pdvSubtotal = pdvItens.reduce((s, i) => s + (i.preco_custom ?? i.produto.preco) * i.quantidade, 0);
-        const pdvFiltrados = produtos.filter(p => p.vendavel !== false && p.nome.toLowerCase().includes(pdvBusca.toLowerCase()));
-        const ajustarQtd = (produtoId: string, delta: number) => {
-          setPdvItens(prev => {
-            const ex = prev.find(i => i.produto.id === produtoId);
-            if (!ex) return prev;
-            const nova = ex.quantidade + delta;
-            if (nova <= 0) return prev.filter(i => i.produto.id !== produtoId);
-            return prev.map(i => i.produto.id === produtoId ? { ...i, quantidade: nova } : i);
-          });
-        };
-        // Preco unitario editavel (ex: saco de agregado a R$5 na retirada).
-        // Grava em preco_custom; valor igual ao catalogo limpa o override.
-        const ajustarPreco = (produtoId: string, preco: number | null) => {
-          setPdvItens(prev => prev.map(i => {
-            if (i.produto.id !== produtoId) return i;
-            const limpo: { produto: Produto; quantidade: number; preco_custom?: number } = { ...i };
-            if (preco === null || preco === i.produto.preco) delete limpo.preco_custom;
-            else limpo.preco_custom = preco;
-            return limpo;
-          }));
-        };
-        return (
-          <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4" onClick={() => !salvandoPDV && setMostrarPDV(false)}>
-            <div className="bg-white rounded-2xl shadow-2xl max-w-2xl w-full max-h-[90vh] overflow-y-auto p-5" onClick={e => e.stopPropagation()}>
-              <div className="flex items-center justify-between mb-4">
-                <h2 className="text-lg font-bold text-gray-800">🏪 Venda Rápida (PDV)</h2>
-                <button onClick={() => setMostrarPDV(false)} disabled={salvandoPDV} className="text-gray-400 hover:text-gray-600 text-2xl leading-none">&times;</button>
+      {/* Modal Retira agora (balcão) — so o recebimento; o carrinho e o do pedido */}
+      {mostrarRetiraAgora && (
+        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4" onClick={() => !salvandoOrcamento && setMostrarRetiraAgora(false)}>
+          <div className="bg-white rounded-2xl shadow-2xl max-w-md w-full p-5" onClick={e => e.stopPropagation()}>
+            <div className="flex items-center justify-between mb-1">
+              <h2 className="text-lg font-bold text-gray-800">🏪 Retira agora</h2>
+              <button onClick={() => setMostrarRetiraAgora(false)} disabled={salvandoOrcamento} className="text-gray-400 hover:text-gray-600 text-2xl leading-none">&times;</button>
+            </div>
+            <p className="text-xs text-gray-500 mb-4">{nomeCliente || 'Cliente'} · {itens.length} {itens.length === 1 ? 'item' : 'itens'}. O pedido fica como retirado e o estoque é baixado.</p>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mb-4">
+              <div>
+                <label className="block text-xs font-medium text-gray-700 mb-1">Pagamento</label>
+                <select value={balcaoStatusPagamento} onChange={e => setBalcaoStatusPagamento(e.target.value as 'pago' | 'pendente')}
+                  className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#F7941D] bg-white">
+                  <option value="pago">✅ Pago agora</option>
+                  <option value="pendente">⏳ Vai pagar depois</option>
+                </select>
               </div>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mb-4">
-                <div>
-                  <label className="block text-xs font-medium text-gray-700 mb-1">Cliente *</label>
-                  <input type="text" value={pdvNome} onChange={e => setPdvNome(e.target.value)} placeholder="Cliente balcão"
-                    className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#F7941D]" />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-gray-700 mb-1">Telefone (opcional)</label>
-                  <input type="tel" value={pdvTelefone} onChange={e => setPdvTelefone(e.target.value)} placeholder="—"
-                    className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#F7941D]" />
-                </div>
+              <div>
+                <label className="block text-xs font-medium text-gray-700 mb-1">Forma de pagamento</label>
+                <select value={balcaoFormaPagamento} onChange={e => { setBalcaoFormaPagamento(e.target.value as 'pix' | 'dinheiro' | 'debito' | 'credito'); setBalcaoParcelas(null); }}
+                  className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#F7941D] bg-white">
+                  <option value="pix">PIX</option>
+                  <option value="dinheiro">Dinheiro</option>
+                  <option value="debito">Débito</option>
+                  <option value="credito">Crédito</option>
+                </select>
               </div>
-              <div className="mb-3">
-                <input type="text" value={pdvBusca} onChange={e => setPdvBusca(e.target.value)} placeholder="Buscar produto para adicionar..."
-                  className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#F7941D]" />
-                {pdvBusca && (
-                  <div className="mt-2 max-h-48 overflow-y-auto border border-gray-200 rounded-lg">
-                    {pdvFiltrados.slice(0, 20).map(p => (
-                      <button key={p.id} type="button" onClick={() => {
-                        setPdvItens(prev => {
-                          const ex = prev.find(i => i.produto.id === p.id);
-                          if (ex) return prev.map(i => i.produto.id === p.id ? { ...i, quantidade: i.quantidade + 1 } : i);
-                          return [...prev, { produto: p, quantidade: 1 }];
-                        });
-                      }} className="w-full flex justify-between items-center text-left px-3 py-2 text-sm hover:bg-orange-50 border-b border-gray-100 last:border-0">
-                        <span className="truncate">{p.nome}</span>
-                        <span className="text-xs font-semibold text-[#F7941D]">R$ {formatBRL(p.preco)}/{p.unidade}</span>
-                      </button>
-                    ))}
-                    {pdvFiltrados.length === 0 && <p className="text-xs text-gray-400 px-3 py-2">Nenhum produto</p>}
-                  </div>
-                )}
-              </div>
-              {pdvItens.length > 0 && (
-                <div className="mb-4 border border-gray-200 rounded-lg divide-y divide-gray-100">
-                  {pdvItens.map(item => (
-                    <div key={item.produto.id} className="flex items-center justify-between p-2">
-                      <div className="flex-1 min-w-0 mr-2">
-                        <p className="text-sm font-medium text-gray-800 truncate">{item.produto.nome}</p>
-                        <div className="flex items-center gap-1 mt-0.5 flex-wrap">
-                          <span className="text-xs text-gray-500">R$</span>
-                          <input
-                            type="number" min={0} step={0.01}
-                            value={item.preco_custom ?? item.produto.preco}
-                            onChange={e => { const v = parseFloat(e.target.value); ajustarPreco(item.produto.id, isNaN(v) ? null : v); }}
-                            className="w-20 text-xs border border-gray-200 rounded px-1.5 py-1 text-gray-700 focus:outline-none focus:ring-1 focus:ring-[#F7941D] [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none" />
-                          <span className="text-xs text-gray-500 whitespace-nowrap">× {item.quantidade} = R$ {formatBRL((item.preco_custom ?? item.produto.preco) * item.quantidade)}</span>
-                          {item.preco_custom != null && item.preco_custom !== item.produto.preco && (
-                            <span className="text-[10px] text-[#F7941D] font-semibold whitespace-nowrap">✎ alterado</span>
-                          )}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1">
-                        <button type="button" onClick={() => ajustarQtd(item.produto.id, -1)} className="bg-gray-200 text-gray-700 w-7 h-7 rounded font-bold">−</button>
-                        <span className="w-10 text-center text-sm font-semibold">{item.quantidade}</span>
-                        <button type="button" onClick={() => ajustarQtd(item.produto.id, 1)} className="bg-gray-200 text-gray-700 w-7 h-7 rounded font-bold">+</button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
+              {/* Parcelas so importam quando o dinheiro entra agora (pago). */}
+              {balcaoStatusPagamento === 'pago' && (
+                <SeletorParcelas
+                  metodo={balcaoFormaPagamento}
+                  value={balcaoParcelas}
+                  onChange={setBalcaoParcelas}
+                  obrigatorio
+                  className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#F7941D] bg-white"
+                />
               )}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mb-4">
-                <div>
-                  <label className="block text-xs font-medium text-gray-700 mb-1">Status pagamento</label>
-                  <select value={pdvStatusPagamento} onChange={e => setPdvStatusPagamento(e.target.value as 'pago' | 'pendente')}
-                    className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#F7941D] bg-white">
-                    <option value="pago">✅ Pago</option>
-                    <option value="pendente">⏳ Pendente</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-gray-700 mb-1">Forma de pagamento</label>
-                  <select value={pdvFormaPagamento} onChange={e => { setPdvFormaPagamento(e.target.value as 'pix' | 'dinheiro' | 'debito' | 'credito'); setPdvParcelas(null); }}
-                    className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#F7941D] bg-white">
-                    <option value="pix">PIX</option>
-                    <option value="dinheiro">Dinheiro</option>
-                    <option value="debito">Débito</option>
-                    <option value="credito">Crédito</option>
-                  </select>
-                </div>
-                {/* Parcelas so importam quando o dinheiro entra agora (pago). */}
-                {pdvStatusPagamento === 'pago' && (
-                  <SeletorParcelas
-                    metodo={pdvFormaPagamento}
-                    value={pdvParcelas}
-                    onChange={setPdvParcelas}
-                    obrigatorio
-                    className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#F7941D] bg-white"
-                  />
-                )}
-              </div>
-              <div className="flex justify-between items-center mb-3 px-1">
-                <span className="text-sm text-gray-600">Total:</span>
-                <span className="text-xl font-bold text-[#F7941D]">R$ {formatBRL(pdvSubtotal)}</span>
-              </div>
-              <div className="flex gap-2">
-                <button onClick={() => setMostrarPDV(false)} disabled={salvandoPDV}
-                  className="flex-1 bg-gray-200 text-gray-700 py-2 rounded-lg font-medium hover:bg-gray-300 transition disabled:opacity-50">Cancelar</button>
-                <button onClick={finalizarVendaPDV} disabled={salvandoPDV || pdvItens.length === 0 || !pdvNome.trim()}
-                  className="flex-1 bg-green-600 text-white py-2 rounded-lg font-bold hover:bg-green-700 transition disabled:opacity-50">
-                  {salvandoPDV ? 'Salvando...' : 'Finalizar Venda'}
-                </button>
-              </div>
+            </div>
+            <div className="flex justify-between items-center mb-3 px-1">
+              <span className="text-sm text-gray-600">Total:</span>
+              <span className="text-xl font-bold text-[#F7941D]">R$ {formatBRL(totalFinal)}</span>
+            </div>
+            <div className="flex gap-2">
+              <button onClick={() => setMostrarRetiraAgora(false)} disabled={salvandoOrcamento}
+                className="flex-1 bg-gray-200 text-gray-700 py-2 rounded-lg font-medium hover:bg-gray-300 transition disabled:opacity-50">Voltar</button>
+              <button onClick={finalizarRetiraAgora} disabled={salvandoOrcamento || itens.length === 0}
+                className="flex-1 bg-green-600 text-white py-2 rounded-lg font-bold hover:bg-green-700 transition disabled:opacity-50">
+                {salvandoOrcamento ? 'Salvando...' : 'Finalizar venda'}
+              </button>
             </div>
           </div>
-        );
-      })()}
+        </div>
+      )}
 
       {/* Modal Registrar Entrega Parcial */}
       {mostrarRegistrarParcial && orcamentoDetalhe && (
@@ -6998,6 +6925,7 @@ export default function OrcamentoApp() {  // Auth state
           clienteId={clienteProfileId}
           onClose={() => setClienteProfileId(null)}
           onAbrirPedido={abrirDetalhe}
+          onPedidoMudou={() => { carregarRetiradas(); carregarHistorico(); }}
         />
       )}
 

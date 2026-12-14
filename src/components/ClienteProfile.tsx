@@ -782,6 +782,73 @@ function HistoricoSecao({
   );
 }
 
+// ---- Retiradas pendentes (dez/2026) ----
+// Pedido vendido pra retirar depois ("Retira depois"): quando o cliente vem
+// buscar, a atendente abre a ficha dele e registra a retirada aqui.
+
+function RetiradasPendentesSecao({
+  compras,
+  onAbrirPedido,
+  onMudou,
+  mostrarToast,
+}: {
+  compras: CompraResumo[];
+  onAbrirPedido?: (orcamentoId: string) => void;
+  onMudou: () => void;
+  mostrarToast: (tipo: 'sucesso' | 'erro', msg: string) => void;
+}) {
+  const [registrando, setRegistrando] = useState<string | null>(null);
+  const pendentes = compras.filter(c => c.status === 'retirada_pendente');
+  if (pendentes.length === 0) return null;
+
+  async function registrar(c: CompraResumo) {
+    if (c.status_pagamento !== 'completo'
+      && !window.confirm(`O pedido ${c.codigo || ''} ainda não está totalmente pago.\n\nRegistrar a retirada mesmo assim?`)) return;
+    setRegistrando(c.id);
+    try {
+      const res = await fetch(`/api/orcamentos/${c.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'completo', _previous_status: c.status }),
+        cache: 'no-store',
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      mostrarToast('sucesso', `Retirada do pedido ${c.codigo || ''} registrada`);
+      onMudou();
+    } catch (e) {
+      console.error('Erro ao registrar retirada', e);
+      mostrarToast('erro', 'Não foi possível registrar a retirada. Tente de novo.');
+    }
+    setRegistrando(null);
+  }
+
+  return (
+    <div className="rounded-xl border border-purple-200 bg-purple-50 p-4">
+      <h3 className="mb-2 text-sm font-bold text-purple-800">🏪 Retiradas pendentes ({pendentes.length})</h3>
+      <div className="space-y-2">
+        {pendentes.map(c => (
+          <div key={c.id} className="flex items-center justify-between gap-2 rounded-lg border border-purple-100 bg-white px-3 py-2">
+            <button onClick={() => onAbrirPedido?.(c.id)} className="min-w-0 text-left">
+              <p className="truncate text-sm font-medium text-gray-800">{c.codigo || '—'} · R$ {formatBRL(c.total)}</p>
+              <p className="text-xs text-gray-500">
+                {formatarDataCurta(c.data)}
+                {c.status_pagamento === 'completo' ? ' · ✅ Pago' : ' · ⚠️ Falta receber'}
+              </p>
+            </button>
+            <button
+              onClick={() => registrar(c)}
+              disabled={registrando === c.id}
+              className="shrink-0 rounded-lg bg-purple-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-purple-700 disabled:opacity-50"
+            >
+              {registrando === c.id ? 'Registrando...' : '✅ Registrar retirada'}
+            </button>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 // ---- Componente principal ----
 
 interface ClienteProfileProps {
@@ -789,9 +856,12 @@ interface ClienteProfileProps {
   onClose: () => void;
   // Usado a partir da Tarefa 4 (clique numa compra do histórico)
   onAbrirPedido?: (orcamentoId: string) => void;
+  // Avisa o pai quando um pedido muda aqui (ex.: retirada registrada), pra
+  // atualizar as listas de retiradas/historico.
+  onPedidoMudou?: () => void;
 }
 
-export default function ClienteProfile({ clienteId, onClose, onAbrirPedido }: ClienteProfileProps) {
+export default function ClienteProfile({ clienteId, onClose, onAbrirPedido, onPedidoMudou }: ClienteProfileProps) {
   const [cliente, setCliente] = useState<ClienteCompleto | null>(null);
   const [carregando, setCarregando] = useState(true);
   const [erro, setErro] = useState<string | null>(null);
@@ -1025,6 +1095,13 @@ export default function ClienteProfile({ clienteId, onClose, onAbrirPedido }: Cl
                 <CardMetrica label="Total comprado" valor={`R$ ${formatBRL(cliente.total_compras)}`} />
                 <CardMetrica label="Última compra" valor={formatarData(cliente.ultima_compra)} />
               </div>
+
+              <RetiradasPendentesSecao
+                compras={cliente.compras}
+                onAbrirPedido={onAbrirPedido}
+                onMudou={() => { carregar(); onPedidoMudou?.(); }}
+                mostrarToast={mostrarToast}
+              />
 
               {/* Ultimo contato + historico de conversas (cliente_contatos) */}
               <Secao titulo="Contatos">
