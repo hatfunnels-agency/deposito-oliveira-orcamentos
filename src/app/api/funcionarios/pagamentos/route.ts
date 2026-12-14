@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/lib/supabase';
 import { exigirAdmin } from '@/lib/auth-admin';
-import { brutoDoPeriodo, hojeSP, periodosSeguintesVencidos, proximoPeriodo } from '@/lib/folha';
+import { brutoDoPeriodo, descontoFaltas, hojeSP, periodosSeguintesVencidos, proximoPeriodo } from '@/lib/folha';
 import { CATEGORIA_FOLHA, METODOS, carregarCategorias, categoriaPorNome, hashInterno } from '@/lib/financeiro/contas-pagar';
 import { carregarContasFinanceiras, contaPorTipo } from '@/lib/financeiro/saldos';
 import { dataBR } from '@/lib/financeiro/datas';
@@ -48,7 +48,9 @@ async function lancarFolha(l: { conta_id: string; data: string; descricao: strin
 
 /**
  * GET /api/funcionarios/pagamentos?funcionario_id=&de=&ate=
- * Historico de pagamentos com os vales que cada um descontou.
+ * Historico de pagamentos com os vales e as faltas que cada um descontou.
+ * `empresa_cnpj` vai junto para o cabecalho do holerite (rota so de admin;
+ * o CNPJ nunca fica no repositorio).
  */
 export async function GET(request: NextRequest) {
   const negado = await exigirAdmin(request);
@@ -57,7 +59,7 @@ export async function GET(request: NextRequest) {
     const sp = request.nextUrl.searchParams;
     let q = supabaseAdmin
       .from('funcionario_pagamentos')
-      .select('*, funcionarios ( nome, frequencia ), funcionario_vales ( id, data, valor, descricao )')
+      .select('*, funcionarios ( nome, frequencia, funcao, data_admissao, salario_mensal ), funcionario_vales ( id, data, valor, descricao ), funcionario_faltas ( id, data, tipo, desconta_dsr, descricao, valor_desconto, dsr_desconto )')
       .order('pago_em', { ascending: false })
       .order('criado_em', { ascending: false })
       .limit(200);
@@ -65,9 +67,16 @@ export async function GET(request: NextRequest) {
     if (fid) q = q.eq('funcionario_id', fid);
     if (sp.get('de')) q = q.gte('pago_em', sp.get('de')!);
     if (sp.get('ate')) q = q.lte('pago_em', sp.get('ate')!);
-    const { data, error } = await q;
+    const [{ data, error }, { data: cfg }] = await Promise.all([
+      q,
+      supabaseAdmin.from('configuracoes').select('valor').eq('chave', 'financeiro_cnpj_proprio').maybeSingle(),
+    ]);
     if (error) throw error;
-    return NextResponse.json({ pagamentos: data || [] });
+    // A chave pode guardar mais de um CNPJ (conciliacao): o holerite usa o primeiro.
+    const cnpj = String(cfg?.valor ?? '').replace(/\D/g, '').slice(0, 14);
+    const empresaCnpj = cnpj.length === 14
+      ? cnpj.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, '$1.$2.$3/$4-$5') : null;
+    return NextResponse.json({ pagamentos: data || [], empresa_cnpj: empresaCnpj });
   } catch (e) {
     console.error('Erro em GET /api/funcionarios/pagamentos:', e);
     return NextResponse.json({ error: 'Erro ao carregar pagamentos' }, { status: 500 });
@@ -132,6 +141,18 @@ export async function POST(request: NextRequest) {
     const creditos = (vales || []).filter(v => Number(v.valor) < 0);
     const totalCreditos = Math.round(creditos.reduce((a, v) => a + Number(v.valor), 0) * 100) / 100;
     const valesAbertos = Math.round(valesPositivos.reduce((a, v) => a + Number(v.valor), 0) * 100) / 100;
+    // Faltas em aberto ate o fim do periodo pago (inclusive as anotadas
+    // atrasadas, de periodos anteriores). Depois do fim ficam pro proximo.
+    const { data: faltasRaw } = await supabaseAdmin
+      .from('funcionario_faltas')
+      .select('id, data, tipo, desconta_dsr')
+      .eq('funcionario_id', f.id)
+      .is('pagamento_id', null)
+      .lte('data', periodo.fim)
+      .order('data');
+    const faltas = descontoFaltas(base.salario_mensal, faltasRaw || []);
+    const totalFaltas = faltas.total;
+
     // Desconto parcial (29/10): quem esta com vale maior que o salario do
     // periodo desconta so uma parte agora; o resto continua em aberto e cai
     // na proxima quinzena. O vale que fica no meio e dividido em dois
@@ -146,7 +167,7 @@ export async function POST(request: NextRequest) {
     // Valor pago (29/10): o que saiu de fato. Diferente do liquido calculado,
     // a diferenca vira vale (pagou a mais = adiantamento) ou saldo a receber
     // (pagou a menos = vale negativo), pra proxima quinzena fechar sozinha.
-    const liquidoCalculado = Math.round((bruto.valor - totalVales + ajuste) * 100) / 100;
+    const liquidoCalculado = Math.round((bruto.valor - totalVales - totalFaltas + ajuste) * 100) / 100;
     const valorPago = body.valor_pago === undefined || body.valor_pago === null || body.valor_pago === ''
       ? liquidoCalculado : Math.round(Number(body.valor_pago) * 100) / 100;
     if (!Number.isFinite(valorPago) || valorPago < 0) return NextResponse.json({ error: 'Valor pago inválido.' }, { status: 400 });
@@ -162,6 +183,7 @@ export async function POST(request: NextRequest) {
         pago_em: pagoEm,
         valor_bruto: bruto.valor,
         total_vales: totalVales,
+        total_faltas: totalFaltas,
         ajuste,
         valor_liquido: valorPago,
         observacoes: [
@@ -216,6 +238,20 @@ export async function POST(request: NextRequest) {
         await supabaseAdmin.from('funcionario_vales').update({ pagamento_id: null }).eq('pagamento_id', pag.id);
         await supabaseAdmin.from('funcionario_pagamentos').delete().eq('id', pag.id);
         throw eV;
+      }
+    }
+
+    if (faltas.itens.length) {
+      // Retrato do desconto em cada falta (o holerite le daqui).
+      const erros = await Promise.all(faltas.itens.map(it => supabaseAdmin.from('funcionario_faltas')
+        .update({ pagamento_id: pag.id, valor_desconto: it.valor_desconto, dsr_desconto: it.dsr_desconto })
+        .eq('id', it.id!)));
+      const eFal = erros.find(r => r.error)?.error;
+      if (eFal) {
+        await supabaseAdmin.from('funcionario_faltas').update({ pagamento_id: null, valor_desconto: null, dsr_desconto: null }).eq('pagamento_id', pag.id);
+        await supabaseAdmin.from('funcionario_vales').update({ pagamento_id: null }).eq('pagamento_id', pag.id);
+        await supabaseAdmin.from('funcionario_pagamentos').delete().eq('id', pag.id);
+        throw eFal;
       }
     }
 
@@ -293,6 +329,8 @@ export async function DELETE(request: NextRequest) {
         .eq('funcionario_id', pag.funcionario_id).is('pagamento_id', null).eq('data', pagCompleto.pago_em)
         .or('descricao.like.Adiantamento: pago a mais no salário de%,descricao.like.Saldo a receber: pago a menos no salário de%');
     }
+    // Faltas voltam a ficar em aberto (a FK tambem soltaria, mas o retrato do desconto precisa sumir).
+    await supabaseAdmin.from('funcionario_faltas').update({ pagamento_id: null, valor_desconto: null, dsr_desconto: null }).eq('pagamento_id', id);
     const { error } = await supabaseAdmin.from('funcionario_pagamentos').delete().eq('id', id);
     if (error) throw error;
     return NextResponse.json({ ok: true });

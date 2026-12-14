@@ -1,9 +1,12 @@
 'use client';
 
 import { useState, useEffect, useCallback } from 'react';
-import { Users, Wallet, CalendarClock, HandCoins, Plus, X, Trash2, Pencil, Paperclip, FileText, AlertTriangle } from 'lucide-react';
+import { Users, Wallet, CalendarClock, HandCoins, Plus, X, Trash2, Pencil, Paperclip, FileText, AlertTriangle, UserX, Printer } from 'lucide-react';
 import { supabaseBrowser } from '@/lib/supabase-client';
-import { FREQUENCIA_LABELS, brutoDoPeriodo, periodosSeguintesVencidos, valorPeriodo, type Frequencia } from '@/lib/folha';
+import {
+  FREQUENCIA_LABELS, TIPO_FALTA_LABELS, brutoDoPeriodo, descontoFaltas, diaria, periodosSeguintesVencidos, valorPeriodo, valorPorExtenso,
+  type Frequencia, type TipoFalta,
+} from '@/lib/folha';
 import {
   BUCKET_DOCUMENTOS, MIMES_ACEITOS, TAMANHO_MAXIMO, TIPOS_DOCUMENTO, type TipoDocumento,
 } from '@/lib/documentos-funcionario';
@@ -13,6 +16,16 @@ interface Vale {
   data: string;
   valor: number;
   descricao: string | null;
+}
+
+interface Falta {
+  id: string;
+  data: string;
+  tipo: TipoFalta;
+  desconta_dsr: boolean;
+  descricao: string | null;
+  valor_desconto?: number | null;
+  dsr_desconto?: number | null;
 }
 
 interface Funcionario {
@@ -38,11 +51,14 @@ interface Funcionario {
     dias: number;
     dias_periodo: number;
     total_vales: number;
+    total_faltas: number;
+    dias_falta: number;
     a_receber: number;
     atrasado: boolean;
     dias_ate: number;
   };
   vales_abertos: Vale[];
+  faltas_abertas: Falta[];
   ultimo_pagamento: { pago_em: string; valor_liquido: number } | null;
   tempo_casa: { anos: number; meses: number; proximo_aniversario: string };
   documentos: { total: number; tipos: string[]; vencidos: string[]; vencendo: string[] };
@@ -66,11 +82,13 @@ interface Pagamento {
   pago_em: string;
   valor_bruto: number;
   total_vales: number;
+  total_faltas: number;
   ajuste: number;
   valor_liquido: number;
   observacoes: string | null;
-  funcionarios: { nome: string; frequencia: Frequencia } | null;
+  funcionarios: { nome: string; frequencia: Frequencia; funcao: string | null; data_admissao: string; salario_mensal: number } | null;
   funcionario_vales: Vale[];
+  funcionario_faltas: Falta[];
 }
 
 type Vista = 'pagamentos' | 'equipe' | 'historico' | 'encargos';
@@ -155,6 +173,8 @@ export default function FuncionariosTab() {
   // registro so (acerto de atrasados, ex.: mes inteiro na virada pra quinzenal).
   // descontar: quanto dos vales abertos desconta agora ('' = automatico: tudo,
   // ou so ate zerar o liquido). O resto fica em aberto pra proxima quinzena.
+  const [modalFalta, setModalFalta] = useState<{ funcionario_id: string; data: string; tipo: TipoFalta; desconta_dsr: boolean; descricao: string } | null>(null);
+  const [empresaCnpj, setEmpresaCnpj] = useState<string | null>(null);
   const [modalPagar, setModalPagar] = useState<{ f: Funcionario; ajuste: string; pago_em: string; observacoes: string; juntar_vencidos: boolean; descontar: string; valor_pago: string } | null>(null);
   const [modalFunc, setModalFunc] = useState<{ id: string | null; form: typeof FORM_VAZIO } | null>(null);
   const [salvando, setSalvando] = useState(false);
@@ -185,6 +205,7 @@ export default function FuncionariosTab() {
     try {
       const json = await api('/api/funcionarios/pagamentos');
       setHistorico(json.pagamentos || []);
+      setEmpresaCnpj(json.empresa_cnpj ?? null);
     } catch (e) {
       setErro((e as Error).message);
     }
@@ -200,6 +221,7 @@ export default function FuncionariosTab() {
   const proximos7 = ativos.filter(f => f.proximo.dias_ate <= 7);
   const totalProximos7 = proximos7.reduce((a, f) => a + f.proximo.a_receber, 0);
   const totalVales = ativos.reduce((a, f) => a + f.proximo.total_vales, 0);
+  const totalFaltasAbertas = aPagar.reduce((a, f) => a + f.faltas_abertas.filter(x => x.tipo !== 'justificada').length, 0);
   const folhaMensal = ativos.reduce((a, f) => a + Number(f.salario_mensal), 0);
   const custoRegistrado = ativos.reduce((a, f) => a + f.encargos.custo_total, 0);
 
@@ -231,6 +253,34 @@ export default function FuncionariosTab() {
     }
   };
 
+  const abrirFalta = (funcionario_id: string) =>
+    setModalFalta({ funcionario_id, data: hoje, tipo: 'falta', desconta_dsr: false, descricao: '' });
+
+  const salvarFalta = async () => {
+    if (!modalFalta) return;
+    setSalvando(true);
+    try {
+      const json = await api('/api/funcionarios/faltas', { method: 'POST', body: JSON.stringify(modalFalta) });
+      if (json.aviso) alert(json.aviso);
+      setModalFalta(null);
+      await carregar();
+    } catch (e) {
+      alert((e as Error).message);
+    } finally {
+      setSalvando(false);
+    }
+  };
+
+  const apagarFalta = async (x: Falta) => {
+    if (!confirm(`Apagar a falta de ${dataBR(x.data)}?`)) return;
+    try {
+      await api(`/api/funcionarios/faltas?id=${x.id}`, { method: 'DELETE' });
+      await carregar();
+    } catch (e) {
+      alert((e as Error).message);
+    }
+  };
+
   // Numeros do modal Pagar (mesma conta na tela e no envio).
   const calculoPagar = (() => {
     if (!modalPagar) return null;
@@ -247,16 +297,18 @@ export default function FuncionariosTab() {
     const brutoVencidos = vencidos.reduce((s, p) => s + brutoDoPeriodo(f, p).valor, 0);
     const bruto = Math.round((f.proximo.bruto + (juntar ? brutoVencidos : 0)) * 100) / 100;
     const fimPeriodo = juntar ? vencidos[vencidos.length - 1].fim : f.proximo.fim;
+    // Faltas em aberto ate o fim do periodo (mesma conta da API).
+    const faltas = descontoFaltas(Number(f.salario_mensal), f.faltas_abertas.filter(x => x.data <= fimPeriodo));
     // Automatico: desconta tudo; se os vales passam do salario, so ate zerar.
-    const descontarAuto = Math.min(vales, Math.max(0, Math.round((bruto - saldoAnterior + ajuste) * 100) / 100));
+    const descontarAuto = Math.min(vales, Math.max(0, Math.round((bruto - saldoAnterior - faltas.total + ajuste) * 100) / 100));
     const digitado = modalPagar.descontar === '' ? NaN : Number(modalPagar.descontar.replace(',', '.'));
     const descontar = Number.isFinite(digitado) ? Math.min(vales, Math.max(0, Math.round(digitado * 100) / 100)) : descontarAuto;
     const ficaAberto = Math.round((vales - descontar) * 100) / 100;
-    const liquido = Math.round((bruto - descontar - saldoAnterior + ajuste) * 100) / 100;
+    const liquido = Math.round((bruto - descontar - saldoAnterior - faltas.total + ajuste) * 100) / 100;
     const pagoDigitado = modalPagar.valor_pago === '' ? NaN : Number(modalPagar.valor_pago.replace(',', '.'));
     const valorPago = Number.isFinite(pagoDigitado) && pagoDigitado >= 0 ? Math.round(pagoDigitado * 100) / 100 : liquido;
     const diferenca = Math.round((valorPago - liquido) * 100) / 100;
-    return { f, ajuste, valesConsiderados, saldoAnterior, vales, vencidos, juntar, brutoVencidos, bruto, fimPeriodo, descontar, ficaAberto, liquido, valorPago, diferenca };
+    return { f, ajuste, valesConsiderados, saldoAnterior, vales, vencidos, juntar, brutoVencidos, bruto, fimPeriodo, faltas, descontar, ficaAberto, liquido, valorPago, diferenca };
   })();
 
   const confirmarPagamento = async () => {
@@ -298,6 +350,7 @@ export default function FuncionariosTab() {
     setModalExtrato({ f, pagamentos: null });
     try {
       const json = await api(`/api/funcionarios/pagamentos?funcionario_id=${f.id}`);
+      setEmpresaCnpj(json.empresa_cnpj ?? null);
       setModalExtrato(prev => (prev && prev.f.id === f.id ? { f, pagamentos: json.pagamentos || [] } : prev));
     } catch (e) {
       setErro((e as Error).message);
@@ -310,13 +363,16 @@ export default function FuncionariosTab() {
   const eventosExtrato = (f: Funcionario, pagamentos: Pagamento[]) => {
     type Evento =
       | { tipo: 'pagamento'; data: string; p: Pagamento }
-      | { tipo: 'vale'; data: string; v: Vale; pagoEm: string | null };
+      | { tipo: 'vale'; data: string; v: Vale; pagoEm: string | null }
+      | { tipo: 'falta'; data: string; x: Falta; pagoEm: string | null };
     const lista: Evento[] = [];
     for (const p of pagamentos) {
       lista.push({ tipo: 'pagamento', data: p.pago_em, p });
       for (const v of p.funcionario_vales || []) lista.push({ tipo: 'vale', data: v.data, v, pagoEm: p.pago_em });
+      for (const x of p.funcionario_faltas || []) lista.push({ tipo: 'falta', data: x.data, x, pagoEm: p.pago_em });
     }
     for (const v of f.vales_abertos) lista.push({ tipo: 'vale', data: v.data, v, pagoEm: null });
+    for (const x of f.faltas_abertas) lista.push({ tipo: 'falta', data: x.data, x, pagoEm: null });
     // Mesmo dia: pagamento depois dos vales (o vale e descontado nele).
     return lista.sort((a, b) => b.data.localeCompare(a.data) || (a.tipo === 'pagamento' ? -1 : 1) - (b.tipo === 'pagamento' ? -1 : 1));
   };
@@ -329,8 +385,15 @@ export default function FuncionariosTab() {
       if (ev.tipo === 'pagamento') {
         const p = ev.p;
         return `<tr class="pg"><td>${dataBR(p.pago_em)}</td><td><b>Salário</b> ${dataBR(p.periodo_inicio)} a ${dataBR(p.periodo_fim)}` +
-          `<div class="sub">bruto ${brl(p.valor_bruto)} · vales descontados ${brl(p.total_vales)}${Number(p.ajuste) !== 0 ? ` · ajuste ${Number(p.ajuste) > 0 ? '+' : ''}${brl(p.ajuste)}` : ''}${p.observacoes ? ` · ${esc(p.observacoes)}` : ''}</div></td>` +
+          `<div class="sub">bruto ${brl(p.valor_bruto)}${Number(p.total_faltas) > 0 ? ` · faltas ${brl(p.total_faltas)}` : ''} · vales descontados ${brl(p.total_vales)}${Number(p.ajuste) !== 0 ? ` · ajuste ${Number(p.ajuste) > 0 ? '+' : ''}${brl(p.ajuste)}` : ''}${p.observacoes ? ` · ${esc(p.observacoes)}` : ''}</div></td>` +
           `<td class="r"><b>${brl(p.valor_liquido)}</b><div class="sub">pago</div></td></tr>`;
+      }
+      if (ev.tipo === 'falta') {
+        const x = ev.x;
+        const desc = Number(x.valor_desconto || 0) + Number(x.dsr_desconto || 0);
+        return `<tr><td>${dataBR(x.data)}</td><td>${TIPO_FALTA_LABELS[x.tipo]}${x.desconta_dsr ? ' + DSR' : ''}${x.descricao ? ` · ${esc(x.descricao)}` : ''}` +
+          `<div class="sub">${ev.pagoEm ? `descontada no pagamento de ${dataBR(ev.pagoEm)}` : 'em aberto'}</div></td>` +
+          `<td class="r vl">${ev.pagoEm && desc > 0 ? `− ${brl(desc)}` : ''}</td></tr>`;
       }
       const v = ev.v;
       const credito = v.valor < 0;
@@ -355,6 +418,103 @@ export default function FuncionariosTab() {
       <table><thead><tr><th>Data</th><th>Lançamento</th><th class="r">Valor</th></tr></thead><tbody>${linhas}</tbody></table>
       <div class="ftr">Vale em aberto é descontado no próximo pagamento. Saldo a receber é valor pago a menos, somado no próximo pagamento.</div>
       </body></html>`);
+    win.document.close();
+    setTimeout(() => win.print(), 250);
+  };
+
+  // Holerite (recibo de pagamento de salario) com assinatura, em duas vias
+  // numa folha A4: uma fica com o deposito assinada, outra com o funcionario.
+  const imprimirHolerite = (p: Pagamento) => {
+    const win = window.open('', '_blank');
+    if (!win) return;
+    const esc = (t: string | null | undefined) => String(t ?? '').replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c] as string));
+    const fn = p.funcionarios;
+    const nome = fn?.nome ?? '—';
+    const faltas = p.funcionario_faltas || [];
+    const r2 = (v: number) => Math.round(v * 100) / 100;
+    const descDias = r2(faltas.reduce((a, x) => a + Number(x.valor_desconto || 0), 0));
+    const descDsr = r2(faltas.reduce((a, x) => a + Number(x.dsr_desconto || 0), 0));
+    const diasFalta = faltas.reduce((a, x) => a + (x.tipo === 'falta' ? 1 : x.tipo === 'meio_periodo' ? 0.5 : 0), 0);
+    const semanasDsr = faltas.filter(x => Number(x.dsr_desconto || 0) > 0).length;
+    const justificadas = faltas.filter(x => x.tipo === 'justificada');
+    const vales = (p.funcionario_vales || []).filter(v => v.valor > 0);
+    const creditos = (p.funcionario_vales || []).filter(v => v.valor < 0);
+    const totalVales = r2(vales.reduce((a, v) => a + Number(v.valor), 0));
+    const totalCreditos = r2(-creditos.reduce((a, v) => a + Number(v.valor), 0));
+    const ajuste = Number(p.ajuste) || 0;
+    // O que foi pago de fato pode diferir do calculado (campo "valor pago").
+    const calculado = r2(Number(p.valor_bruto) - Number(p.total_vales) - Number(p.total_faltas || 0) + ajuste);
+    const diferenca = r2(Number(p.valor_liquido) - calculado);
+    const dias = Math.round((new Date(`${p.periodo_fim}T00:00:00Z`).getTime() - new Date(`${p.periodo_inicio}T00:00:00Z`).getTime()) / 86400000) + 1;
+
+    type Linha = { desc: string; ref: string; prov: number; descto: number };
+    const linhas: Linha[] = [{ desc: 'Salário do período', ref: `${dias} dias`, prov: Number(p.valor_bruto), descto: 0 }];
+    if (totalCreditos > 0) linhas.push({ desc: 'Saldo a receber de pagamento anterior', ref: '', prov: totalCreditos, descto: 0 });
+    if (ajuste > 0) linhas.push({ desc: 'Acréscimos (hora extra, bônus)', ref: '', prov: ajuste, descto: 0 });
+    if (diferenca > 0.005) linhas.push({ desc: 'Adiantamento (abate no próximo pagamento)', ref: '', prov: diferenca, descto: 0 });
+    if (descDias > 0) linhas.push({ desc: 'Faltas', ref: `${diasFalta.toLocaleString('pt-BR')} dia${diasFalta === 1 ? '' : 's'}`, prov: 0, descto: descDias });
+    if (descDsr > 0) linhas.push({ desc: 'DSR (descanso semanal) por falta', ref: `${semanasDsr} sem.`, prov: 0, descto: descDsr });
+    if (totalVales > 0) linhas.push({ desc: 'Vales / adiantamentos', ref: `${vales.length}`, prov: 0, descto: totalVales });
+    if (ajuste < 0) linhas.push({ desc: 'Outros descontos', ref: '', prov: 0, descto: -ajuste });
+    if (diferenca < -0.005) linhas.push({ desc: 'Saldo a receber no próximo pagamento', ref: '', prov: 0, descto: -diferenca });
+    const totProv = r2(linhas.reduce((a, l) => a + l.prov, 0));
+    const totDesc = r2(linhas.reduce((a, l) => a + l.descto, 0));
+    const liquido = Number(p.valor_liquido);
+    const num = (v: number) => (v ? v.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '');
+
+    const detalhes: string[] = [];
+    const faltasDesc = faltas.filter(x => x.tipo !== 'justificada');
+    if (faltasDesc.length) detalhes.push(`Faltas: ${faltasDesc.map(x => `${dataBR(x.data)}${x.tipo === 'meio_periodo' ? ' (meio período)' : ''}${x.desconta_dsr ? ' (+DSR)' : ''}`).join(', ')}.`);
+    if (justificadas.length) detalhes.push(`Faltas justificadas, sem desconto: ${justificadas.map(x => dataBR(x.data)).join(', ')}.`);
+    if (vales.length) detalhes.push(`Vales: ${vales.map(v => `${dataBR(v.data)} ${brl(v.valor)}${v.descricao ? ` (${esc(v.descricao)})` : ''}`).join('; ')}.`);
+    if (p.observacoes) detalhes.push(`Obs.: ${esc(p.observacoes)}`);
+
+    const via = (qual: string) => `
+      <section class="via">
+        <div class="topo">
+          <div><div class="emp">Depósito Oliveira</div>${empresaCnpj ? `<div class="sub">CNPJ ${empresaCnpj}</div>` : ''}</div>
+          <div class="tit"><b>Recibo de pagamento de salário</b><div class="sub">${qual}</div></div>
+        </div>
+        <table class="cab"><tr>
+          <td><span>Funcionário</span>${esc(nome)}</td>
+          <td><span>Função</span>${esc(fn?.funcao || '—')}</td>
+          <td><span>Admissão</span>${dataBR(fn?.data_admissao)}</td>
+        </tr><tr>
+          <td><span>Período</span>${dataBR(p.periodo_inicio)} a ${dataBR(p.periodo_fim)}</td>
+          <td><span>Pagamento</span>${dataBR(p.pago_em)}</td>
+          <td><span>Salário mensal</span>${fn ? brl(fn.salario_mensal) : '—'}</td>
+        </tr></table>
+        <table class="itens">
+          <thead><tr><th>Descrição</th><th class="r">Referência</th><th class="r">Proventos</th><th class="r">Descontos</th></tr></thead>
+          <tbody>${linhas.map(l => `<tr><td>${l.desc}</td><td class="r">${l.ref}</td><td class="r">${num(l.prov)}</td><td class="r">${num(l.descto)}</td></tr>`).join('')}</tbody>
+          <tfoot>
+            <tr><td colspan="2" class="r">Totais</td><td class="r">${num(totProv)}</td><td class="r">${num(totDesc)}</td></tr>
+            <tr class="liq"><td colspan="3" class="r">Valor líquido recebido</td><td class="r">${brl(liquido)}</td></tr>
+          </tfoot>
+        </table>
+        ${detalhes.length ? `<div class="det">${detalhes.join('<br>')}</div>` : ''}
+        <p class="decl">Declaro ter recebido de Depósito Oliveira a importância líquida de <b>${brl(liquido)}</b> (${valorPorExtenso(liquido)}), referente ao salário do período de ${dataBR(p.periodo_inicio)} a ${dataBR(p.periodo_fim)}, conforme discriminado acima.</p>
+        <div class="ass">
+          <div>Carapicuíba, ____/____/________</div>
+          <div class="linha">${esc(nome)}</div>
+        </div>
+      </section>`;
+
+    win.document.write(`<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Holerite — ${esc(nome)} — ${dataBR(p.periodo_fim)}</title><style>
+      @page{size:A4 portrait;margin:10mm}body{font-family:Arial,sans-serif;font-size:11.5px;color:#222;margin:0}
+      .via{height:136mm;box-sizing:border-box;padding:2mm 0;display:flex;flex-direction:column}
+      .via+.via{border-top:1px dashed #999;padding-top:6mm;margin-top:4mm}
+      .topo{display:flex;justify-content:space-between;align-items:flex-start;border-bottom:2px solid #F7941D;padding-bottom:4px;margin-bottom:6px}
+      .emp{font-size:16px;font-weight:bold;color:#F7941D}.tit{text-align:right;font-size:13px}.sub{color:#777;font-size:10px}
+      table{width:100%;border-collapse:collapse}.cab td{border:1px solid #ddd;padding:3px 6px;width:33%}
+      .cab span{display:block;color:#888;font-size:9px;text-transform:uppercase}
+      .itens{margin-top:6px}.itens th{background:#f3f3f3;text-align:left;padding:4px 6px;border:1px solid #ddd;font-size:10.5px}
+      .itens td{padding:3px 6px;border-left:1px solid #ddd;border-right:1px solid #ddd}.itens tbody tr:last-child td{border-bottom:1px solid #ddd}
+      .itens tfoot td{border:1px solid #ddd;font-weight:bold}.liq td{background:#fff3e3;font-size:13px}.r{text-align:right;white-space:nowrap}
+      .det{margin-top:5px;font-size:10px;color:#555}.decl{margin:8px 0 0;line-height:1.4}
+      .ass{margin-top:auto;display:flex;justify-content:space-between;align-items:flex-end;gap:24px;padding-bottom:2mm}
+      .linha{border-top:1px solid #222;min-width:260px;text-align:center;padding-top:3px}
+      </style></head><body>${via('Via do Depósito')}${via('Via do Funcionário')}</body></html>`);
     win.document.close();
     setTimeout(() => win.print(), 250);
   };
@@ -539,6 +699,11 @@ export default function FuncionariosTab() {
             className="flex items-center gap-1 px-3 py-2 rounded-lg bg-[#F7941D] text-white text-sm font-medium hover:bg-orange-600 disabled:opacity-50"
           ><HandCoins size={16} /> Lançar vale</button>
           <button
+            onClick={() => abrirFalta(ativos[0]?.id ?? '')}
+            disabled={!ativos.length}
+            className="flex items-center gap-1 px-3 py-2 rounded-lg border border-red-300 text-red-700 text-sm font-medium hover:bg-red-50 disabled:opacity-50"
+          ><UserX size={16} /> Registrar falta{totalFaltasAbertas > 0 ? ` (${totalFaltasAbertas} em aberto)` : ''}</button>
+          <button
             onClick={abrirNovoFunc}
             className="flex items-center gap-1 px-3 py-2 rounded-lg border border-gray-300 text-sm font-medium hover:bg-gray-50"
           ><Plus size={16} /> Funcionário</button>
@@ -594,6 +759,11 @@ export default function FuncionariosTab() {
                       onClick={() => setExpandido(aberto ? null : f.id)}
                       className="text-orange-600 hover:underline"
                     >{f.proximo.total_vales < 0 ? `+ Saldo a receber ${brl(-f.proximo.total_vales)}` : `− Vales (${f.vales_abertos.length}) ${brl(f.proximo.total_vales)}`}</button>
+                    {f.faltas_abertas.length > 0 && (
+                      <button onClick={() => setExpandido(aberto ? null : f.id)} className="block ml-auto text-red-600 hover:underline">
+                        − Faltas ({f.faltas_abertas.length}) {brl(f.proximo.total_faltas)}
+                      </button>
+                    )}
                     <p className="font-bold text-gray-900 text-base">A receber {brl(f.proximo.a_receber)}</p>
                   </div>
                   <div className="flex flex-col gap-1">
@@ -605,6 +775,10 @@ export default function FuncionariosTab() {
                       onClick={() => setModalVale({ funcionario_id: f.id, valor: '', data: hoje, descricao: '' })}
                       className="px-3 py-1.5 rounded-lg border text-xs hover:bg-gray-50"
                     >+ Vale</button>
+                    <button
+                      onClick={() => abrirFalta(f.id)}
+                      className="px-3 py-1.5 rounded-lg border border-red-200 text-red-700 text-xs hover:bg-red-50"
+                    >+ Falta</button>
                   </div>
                 </div>
                 {aberto && (
@@ -620,6 +794,23 @@ export default function FuncionariosTab() {
                           </li>
                         ))}
                       </ul>
+                    )}
+                    {f.faltas_abertas.length > 0 && (
+                      <div className="mt-3 pt-2 border-t">
+                        <p className="text-xs font-semibold text-gray-600 mb-1">Faltas em aberto (diária {brl(diaria(Number(f.salario_mensal)))})</p>
+                        <ul className="space-y-1">
+                          {f.faltas_abertas.map(x => (
+                            <li key={x.id} className="flex items-center justify-between text-sm">
+                              <span className={x.tipo === 'justificada' ? 'text-gray-500' : 'text-red-700'}>
+                                {diaSemana(x.data)} {dataBR(x.data)} · {TIPO_FALTA_LABELS[x.tipo]}{x.desconta_dsr ? ' + DSR' : ''}
+                                {x.data > f.proximo.fim && <span className="text-gray-500"> · entra no período seguinte</span>}
+                                {x.descricao ? ` · ${x.descricao}` : ''}
+                              </span>
+                              <button onClick={() => apagarFalta(x)} className="text-gray-400 hover:text-red-600" aria-label="Apagar falta"><Trash2 size={14} /></button>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
                     )}
                     {f.proximo.a_receber < 0 && (
                       <p className="mt-2 text-xs text-red-600">Os vales passaram do salário do período. Ao pagar, o sistema desconta só até zerar e o resto fica em aberto pra próxima quinzena.</p>
@@ -714,14 +905,23 @@ export default function FuncionariosTab() {
                     Vales: {p.funcionario_vales.map(v => `${dataCurta(v.data)} ${brl(v.valor)}`).join(' · ')}
                   </p>
                 )}
+                {p.funcionario_faltas?.length > 0 && (
+                  <p className="text-xs text-red-600 mt-1">
+                    Faltas: {p.funcionario_faltas.map(x => `${dataCurta(x.data)}${x.tipo === 'meio_periodo' ? ' (meio)' : x.tipo === 'justificada' ? ' (just.)' : ''}`).join(' · ')}
+                  </p>
+                )}
                 {p.observacoes && <p className="text-xs text-gray-500 mt-1">Obs.: {p.observacoes}</p>}
               </div>
               <div className="text-right text-sm">
                 <p className="text-gray-500">Bruto {brl(p.valor_bruto)}</p>
+                {Number(p.total_faltas) > 0 && <p className="text-red-600">− Faltas {brl(p.total_faltas)}</p>}
                 <p className="text-orange-600">− Vales {brl(p.total_vales)}</p>
                 {Number(p.ajuste) !== 0 && <p className="text-gray-600">Ajuste {Number(p.ajuste) > 0 ? '+' : ''}{brl(p.ajuste)}</p>}
                 <p className="font-bold">Pago {brl(p.valor_liquido)}</p>
-                <button onClick={() => desfazerPagamento(p)} className="text-xs text-gray-400 hover:text-red-600 mt-1">desfazer</button>
+                <div className="flex gap-3 justify-end mt-1">
+                  <button onClick={() => imprimirHolerite(p)} className="inline-flex items-center gap-1 text-xs text-gray-600 hover:text-[#F7941D]"><Printer size={12} /> Holerite</button>
+                  <button onClick={() => desfazerPagamento(p)} className="text-xs text-gray-400 hover:text-red-600">desfazer</button>
+                </div>
               </div>
             </div>
           ))}
@@ -792,7 +992,7 @@ export default function FuncionariosTab() {
                   <p className="text-xs text-gray-500">{FREQUENCIA_LABELS[f.frequencia]} · salário {brl(f.salario_mensal)}/mês · admissão {dataBR(f.data_admissao)}</p>
                 </div>
                 <div className="flex items-center gap-2">
-                  {pags && pags.length + f.vales_abertos.length > 0 && (
+                  {pags && pags.length + f.vales_abertos.length + f.faltas_abertas.length > 0 && (
                     <button onClick={() => imprimirExtrato(f, pags)} className="px-3 py-1.5 rounded-lg border text-xs hover:bg-gray-50">🖨️ Imprimir</button>
                   )}
                   <button onClick={() => setModalExtrato(null)} aria-label="Fechar"><X size={20} /></button>
@@ -808,21 +1008,35 @@ export default function FuncionariosTab() {
               )}
 
               {!pags && <p className="text-sm text-gray-500">Carregando…</p>}
-              {pags && pags.length + f.vales_abertos.length === 0 && <p className="text-sm text-gray-500">Nenhum pagamento nem vale registrado ainda.</p>}
+              {pags && pags.length + f.vales_abertos.length + f.faltas_abertas.length === 0 && <p className="text-sm text-gray-500">Nenhum pagamento nem vale registrado ainda.</p>}
               {pags && (
                 <ul className="divide-y max-h-[60vh] overflow-y-auto -mx-1 px-1">
-                  {eventosExtrato(f, pags).map(ev => ev.tipo === 'pagamento' ? (
+                  {eventosExtrato(f, pags).map(ev => ev.tipo === 'falta' ? (
+                    <li key={`f-${ev.x.id}`} className="py-2 flex gap-3 items-start">
+                      <span className="text-xs text-gray-500 w-20 shrink-0 pt-0.5">{dataBR(ev.x.data)}</span>
+                      <div className="flex-1 min-w-0 text-sm">
+                        <p>{TIPO_FALTA_LABELS[ev.x.tipo]}{ev.x.desconta_dsr ? ' + DSR' : ''}{ev.x.descricao ? ` · ${ev.x.descricao}` : ''}</p>
+                        <p className="text-xs text-gray-500">{ev.pagoEm ? `descontada no pagamento de ${dataBR(ev.pagoEm)}` : 'em aberto'}</p>
+                      </div>
+                      {ev.pagoEm && Number(ev.x.valor_desconto || 0) + Number(ev.x.dsr_desconto || 0) > 0 && (
+                        <span className="text-sm whitespace-nowrap text-red-700">− {brl(Number(ev.x.valor_desconto || 0) + Number(ev.x.dsr_desconto || 0))}</span>
+                      )}
+                    </li>
+                  ) : ev.tipo === 'pagamento' ? (
                     <li key={`p-${ev.p.id}`} className="py-2 flex gap-3 items-start bg-orange-50/60 -mx-2 px-2 rounded">
                       <span className="text-xs text-gray-500 w-20 shrink-0 pt-0.5">{dataBR(ev.p.pago_em)}</span>
                       <div className="flex-1 min-w-0 text-sm">
                         <p className="font-semibold">Salário {dataBR(ev.p.periodo_inicio)} a {dataBR(ev.p.periodo_fim)}</p>
                         <p className="text-xs text-gray-500">
-                          bruto {brl(ev.p.valor_bruto)} · vales descontados {brl(ev.p.total_vales)}
+                          bruto {brl(ev.p.valor_bruto)}{Number(ev.p.total_faltas) > 0 && ` · faltas ${brl(ev.p.total_faltas)}`} · vales descontados {brl(ev.p.total_vales)}
                           {Number(ev.p.ajuste) !== 0 && ` · ajuste ${Number(ev.p.ajuste) > 0 ? '+' : ''}${brl(ev.p.ajuste)}`}
                         </p>
                         {ev.p.observacoes && <p className="text-xs text-gray-500">{ev.p.observacoes}</p>}
                       </div>
-                      <span className="font-bold text-sm whitespace-nowrap">{brl(ev.p.valor_liquido)}</span>
+                      <div className="text-right">
+                        <span className="font-bold text-sm whitespace-nowrap">{brl(ev.p.valor_liquido)}</span>
+                        <button onClick={() => imprimirHolerite(ev.p)} className="flex items-center gap-1 text-[11px] text-gray-500 hover:text-[#F7941D] ml-auto"><Printer size={11} /> holerite</button>
+                      </div>
                     </li>
                   ) : (
                     <li key={`v-${ev.v.id}`} className="py-2 flex gap-3 items-start">
@@ -954,9 +1168,66 @@ export default function FuncionariosTab() {
         </div>
       )}
 
+      {/* ===== MODAL FALTA ===== */}
+      {modalFalta && (() => {
+        const f = funcs.find(x => x.id === modalFalta.funcionario_id);
+        const prev = f ? descontoFaltas(Number(f.salario_mensal), [{ data: modalFalta.data || hoje, tipo: modalFalta.tipo, desconta_dsr: modalFalta.desconta_dsr }]) : null;
+        return (
+          <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+            <div className="bg-white rounded-2xl w-full max-w-sm p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="font-bold text-lg">Registrar falta</h3>
+                <button onClick={() => setModalFalta(null)} aria-label="Fechar"><X size={20} /></button>
+              </div>
+              <div>
+                <label className={label}>Funcionário</label>
+                <select className={input} value={modalFalta.funcionario_id} onChange={e => setModalFalta({ ...modalFalta, funcionario_id: e.target.value })}>
+                  {aPagar.map(x => <option key={x.id} value={x.id}>{x.nome}</option>)}
+                </select>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className={label}>Dia</label>
+                  <input type="date" className={input} value={modalFalta.data} onChange={e => setModalFalta({ ...modalFalta, data: e.target.value })} />
+                </div>
+                <div>
+                  <label className={label}>Tipo</label>
+                  <select className={input} value={modalFalta.tipo} onChange={e => setModalFalta({ ...modalFalta, tipo: e.target.value as TipoFalta })}>
+                    {(Object.keys(TIPO_FALTA_LABELS) as TipoFalta[]).map(t => <option key={t} value={t}>{TIPO_FALTA_LABELS[t]}</option>)}
+                  </select>
+                </div>
+              </div>
+              {modalFalta.tipo !== 'justificada' && (
+                <label className="flex items-start gap-2 text-xs text-gray-700 cursor-pointer">
+                  <input type="checkbox" className="mt-0.5 accent-[#F7941D]" checked={modalFalta.desconta_dsr}
+                    onChange={e => setModalFalta({ ...modalFalta, desconta_dsr: e.target.checked })} />
+                  <span>Descontar também o descanso semanal (DSR) da semana. A CLT permite em falta sem justificativa; conta uma vez por semana.</span>
+                </label>
+              )}
+              <div>
+                <label className={label}>Observação (opcional)</label>
+                <input className={input} placeholder="ex.: não avisou, atestado médico" value={modalFalta.descricao} onChange={e => setModalFalta({ ...modalFalta, descricao: e.target.value })} />
+              </div>
+              {prev && (
+                <p className="text-xs text-gray-600 bg-gray-50 rounded-lg p-2">
+                  {modalFalta.tipo === 'justificada'
+                    ? 'Falta justificada fica registrada e não desconta do salário.'
+                    : <>Desconto de <b>{brl(prev.total)}</b> no próximo pagamento (diária {brl(prev.diaria)} = salário ÷ 30{prev.total_dsr > 0 ? ', mais 1 diária de DSR' : ''}).</>}
+                </p>
+              )}
+              <button
+                onClick={salvarFalta}
+                disabled={salvando || !modalFalta.funcionario_id || !modalFalta.data}
+                className="w-full py-2 rounded-lg bg-red-600 text-white font-medium disabled:opacity-50"
+              >{salvando ? 'Salvando…' : 'Salvar falta'}</button>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* ===== MODAL PAGAR ===== */}
       {modalPagar && calculoPagar && (() => {
-        const { f, ajuste, valesConsiderados, saldoAnterior, vales, vencidos, juntar, brutoVencidos, bruto, fimPeriodo, descontar, ficaAberto, liquido, valorPago, diferenca } = calculoPagar;
+        const { f, ajuste, valesConsiderados, saldoAnterior, vales, vencidos, juntar, brutoVencidos, bruto, fimPeriodo, faltas, descontar, ficaAberto, liquido, valorPago, diferenca } = calculoPagar;
         return (
           <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
             <div className="bg-white rounded-2xl w-full max-w-sm p-5 space-y-3">
@@ -980,6 +1251,12 @@ export default function FuncionariosTab() {
               <div className="text-sm space-y-1 bg-gray-50 rounded-lg p-3">
                 <div className="flex justify-between"><span>Salário {juntar ? `de ${vencidos.length + 1} períodos` : 'do período'}</span><span>{brl(bruto)}</span></div>
                 {saldoAnterior < -0.005 && <div className="flex justify-between text-emerald-700"><span>+ Saldo a receber (pago a menos antes)</span><span>{brl(-saldoAnterior)}</span></div>}
+                {faltas.total > 0 && (
+                  <div className="flex justify-between text-red-600">
+                    <span>− Faltas ({faltas.dias.toLocaleString('pt-BR')} dia{faltas.dias === 1 ? '' : 's'} × {brl(faltas.diaria)}{faltas.semanas_dsr > 0 ? ` + ${faltas.semanas_dsr} DSR` : ''})</span>
+                    <span>{brl(faltas.total)}</span>
+                  </div>
+                )}
                 <div className="flex justify-between text-orange-600"><span>− Vales descontados agora</span><span>{brl(descontar)}</span></div>
                 {ficaAberto > 0.005 && <div className="flex justify-between text-xs text-gray-500"><span>Fica em aberto pra próxima quinzena</span><span>{brl(ficaAberto)}</span></div>}
                 {ajuste !== 0 && <div className="flex justify-between"><span>Ajuste</span><span>{brl(ajuste)}</span></div>}
@@ -1003,7 +1280,7 @@ export default function FuncionariosTab() {
               <div className="grid grid-cols-2 gap-2">
                 <div>
                   <label className={label}>Ajuste (+/−)</label>
-                  <input className={input} inputMode="decimal" placeholder="ex.: -80 falta" value={modalPagar.ajuste} onChange={e => setModalPagar({ ...modalPagar, ajuste: e.target.value })} />
+                  <input className={input} inputMode="decimal" placeholder="ex.: +100 hora extra" value={modalPagar.ajuste} onChange={e => setModalPagar({ ...modalPagar, ajuste: e.target.value })} />
                 </div>
                 <div>
                   <label className={label}>Pago em</label>
@@ -1012,7 +1289,7 @@ export default function FuncionariosTab() {
               </div>
               <div>
                 <label className={label}>Observação (opcional)</label>
-                <input className={input} placeholder="ex.: falta dia 08, hora extra" value={modalPagar.observacoes} onChange={e => setModalPagar({ ...modalPagar, observacoes: e.target.value })} />
+                <input className={input} placeholder="ex.: hora extra, bônus" value={modalPagar.observacoes} onChange={e => setModalPagar({ ...modalPagar, observacoes: e.target.value })} />
               </div>
               <button
                 onClick={confirmarPagamento}

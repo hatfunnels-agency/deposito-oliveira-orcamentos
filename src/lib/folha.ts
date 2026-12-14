@@ -216,3 +216,86 @@ export function camposFuncionario(body: Record<string, unknown>, parcial: boolea
   }
   return out;
 }
+
+// ---------- faltas ----------
+
+export type TipoFalta = 'falta' | 'meio_periodo' | 'justificada';
+
+export const TIPO_FALTA_LABELS: Record<TipoFalta, string> = {
+  falta: 'Falta (dia inteiro)',
+  meio_periodo: 'Meio período',
+  justificada: 'Justificada (atestado/abonada)',
+};
+
+export interface FaltaBase {
+  id?: string;
+  data: string;
+  tipo: TipoFalta;
+  desconta_dsr: boolean;
+}
+
+/** Diaria = salario mensal / 30 (mes comercial, como a CLT). */
+export const diaria = (salarioMensal: number) => Math.round((salarioMensal / 30) * 100) / 100;
+
+/**
+ * Desconto das faltas: 1 diaria por falta, meia por meio periodo, nada
+ * para justificada. Falta injustificada com `desconta_dsr` tira tambem o
+ * descanso semanal remunerado da semana (domingo a sabado): +1 diaria por
+ * semana, lancada na primeira falta daquela semana.
+ */
+export function descontoFaltas(salarioMensal: number, faltas: FaltaBase[]) {
+  const d = diaria(salarioMensal);
+  const r = (v: number) => Math.round(v * 100) / 100;
+  const ordenadas = [...faltas].sort((a, b) => a.data.localeCompare(b.data));
+  const semanasComDsr = new Set<string>();
+  let dias = 0;
+  const itens = ordenadas.map(f => {
+    const valor = f.tipo === 'falta' ? d : f.tipo === 'meio_periodo' ? r(d / 2) : 0;
+    dias += f.tipo === 'falta' ? 1 : f.tipo === 'meio_periodo' ? 0.5 : 0;
+    let dsr = 0;
+    if (f.tipo !== 'justificada' && f.desconta_dsr) {
+      const semana = somarDias(f.data, -toDate(f.data).getUTCDay());
+      if (!semanasComDsr.has(semana)) {
+        semanasComDsr.add(semana);
+        dsr = d;
+      }
+    }
+    return { ...f, valor_desconto: valor, dsr_desconto: dsr };
+  });
+  const totalDias = r(itens.reduce((a, i) => a + i.valor_desconto, 0));
+  const totalDsr = r(itens.reduce((a, i) => a + i.dsr_desconto, 0));
+  return { diaria: d, itens, dias, semanas_dsr: semanasComDsr.size, total_dias: totalDias, total_dsr: totalDsr, total: r(totalDias + totalDsr) };
+}
+
+const UNIDADES = ['', 'um', 'dois', 'três', 'quatro', 'cinco', 'seis', 'sete', 'oito', 'nove', 'dez', 'onze', 'doze', 'treze', 'quatorze', 'quinze', 'dezesseis', 'dezessete', 'dezoito', 'dezenove'];
+const DEZENAS = ['', '', 'vinte', 'trinta', 'quarenta', 'cinquenta', 'sessenta', 'setenta', 'oitenta', 'noventa'];
+const CENTENAS = ['', 'cento', 'duzentos', 'trezentos', 'quatrocentos', 'quinhentos', 'seiscentos', 'setecentos', 'oitocentos', 'novecentos'];
+
+function extensoAte999(n: number): string {
+  if (n === 0) return '';
+  if (n === 100) return 'cem';
+  const c = Math.floor(n / 100), resto = n % 100;
+  const partes: string[] = [];
+  if (c) partes.push(CENTENAS[c]);
+  if (resto < 20) { if (resto) partes.push(UNIDADES[resto]); }
+  else {
+    const dz = Math.floor(resto / 10), u = resto % 10;
+    partes.push(u ? `${DEZENAS[dz]} e ${UNIDADES[u]}` : DEZENAS[dz]);
+  }
+  return partes.join(' e ');
+}
+
+/** Valor em reais por extenso (para o recibo). Ex.: 1040.5 -> "mil e quarenta reais e cinquenta centavos". */
+export function valorPorExtenso(valor: number): string {
+  const centavosTotal = Math.round(Math.abs(valor) * 100);
+  const reais = Math.floor(centavosTotal / 100);
+  const centavos = centavosTotal % 100;
+  const milhares = Math.floor(reais / 1000), resto = reais % 1000;
+  let txtReais = '';
+  if (milhares) txtReais = milhares === 1 ? 'mil' : `${extensoAte999(milhares)} mil`;
+  if (resto) txtReais += (txtReais ? (resto < 100 || resto % 100 === 0 ? ' e ' : ' ') : '') + extensoAte999(resto);
+  const partes: string[] = [];
+  if (reais) partes.push(`${txtReais} ${reais === 1 ? 'real' : 'reais'}`);
+  if (centavos) partes.push(`${extensoAte999(centavos)} ${centavos === 1 ? 'centavo' : 'centavos'}`);
+  return partes.join(' e ') || 'zero reais';
+}
