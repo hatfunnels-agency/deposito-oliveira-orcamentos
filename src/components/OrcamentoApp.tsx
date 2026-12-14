@@ -20,6 +20,8 @@ import TipoProfissional from './TipoProfissional';
 import ContatosCliente from './ContatosCliente';
 import AssistenteTecnico from './AssistenteTecnico';
 import { montarAvisoEntrega, PERIODO_LABEL, type PeriodoEntrega } from '@/lib/aviso-entrega';
+import QRCode from 'qrcode';
+import { documentoNotas, folhaCliente, folhaMotorista, linkMapa, type DadosNotaEntrega } from '@/lib/notas-entrega';
 import SeletorPeriodo from './SeletorPeriodo';
 import { Menu, LogOut } from 'lucide-react';
 import { TAGS_VALIDAS } from '@/lib/tags';
@@ -2341,6 +2343,72 @@ export default function OrcamentoApp() {  // Auth state
     printWindow.document.write(html);
     printWindow.document.close();
     setTimeout(() => printWindow.print(), 250);
+  };
+
+  // Notas de entrega (14/12/2026): folha do MOTORISTA (carga, endereco com QR,
+  // o que cobrar, passo a passo e canhoto) e folha do CLIENTE (detalhes da
+  // entrega e instrucoes). Com viagem (entrega parcial) sai so o que vai nela;
+  // sem viagem sai o que falta entregar do pedido. Textos em lib/notas-entrega.
+  const imprimirNotasEntrega = async (d: OrcamentoDetalhe, qual: 'motorista' | 'cliente' | 'ambas', ep?: EntregaParcial) => {
+    // Abre a janela ANTES do await, senao o navegador bloqueia o pop-up.
+    const printWindow = window.open('', '_blank');
+    if (!printWindow) { alert('Permita pop-ups para imprimir as notas.'); return; }
+    printWindow.document.write('<p style="font-family:Arial;padding:20px">Preparando as notas...</p>');
+    const ec = d.endereco_completo;
+    const end = ec
+      ? [[ec.rua, ec.numero ? `nº ${ec.numero}` : ''].filter(Boolean).join(', '), ec.complemento, ec.bairro, ec.cidade ? `${ec.cidade}-${ec.estado || ''}` : ''].filter(Boolean).join(' - ')
+      : [[d.clientes?.endereco, d.clientes?.numero ? `nº ${d.clientes.numero}` : ''].filter(Boolean).join(', '), d.clientes?.complemento, d.clientes?.bairro, d.clientes?.cidade ? `${d.clientes.cidade}-${d.clientes.estado || ''}` : ''].filter(Boolean).join(' - ');
+    let itensNota: DadosNotaEntrega['itens'];
+    if (ep) {
+      itensNota = ep.entregas_parciais_itens.map(x => ({ nome: x.orcamento_itens?.produto_nome || '—', quantidade: Number(x.quantidade) || 0, unidade: x.orcamento_itens?.unidade || '' }));
+    } else {
+      const faltam = d.orcamento_itens
+        .map(i => ({ nome: i.produto_nome, quantidade: Number(i.quantidade) - (Number(i.quantidade_entregue) || 0), unidade: i.unidade }))
+        .filter(i => i.quantidade > 1e-9);
+      itensNota = faltam.length > 0 ? faltam : d.orcamento_itens.map(i => ({ nome: i.produto_nome, quantidade: Number(i.quantidade), unidade: i.unidade }));
+    }
+    const total = Number(d.total) || 0;
+    const pago = Number(d.valor_pago) || 0;
+    const mot = d.motorista_id ? motoristas.find(m => m.id === d.motorista_id) : undefined;
+    // Obs sem o bloco FERRAGEM (vai pro romaneio da fabrica).
+    const rawObs = (ep?.observacoes ? ep.observacoes + (d.observacoes ? ' · ' : '') : '') + (d.observacoes || '');
+    const iFerr = rawObs.indexOf('FERRAGEM:');
+    const obs = (iFerr >= 0 ? rawObs.substring(0, iFerr) : rawObs).trim();
+    const destinoMapa = ec?.lat != null && ec?.lng != null ? `${ec.lat},${ec.lng}` : end;
+    let qr: string | null = null;
+    if (destinoMapa) {
+      try { qr = await QRCode.toDataURL(linkMapa(destinoMapa), { margin: 1, width: 220 }); } catch { qr = null; }
+    }
+    const dados: DadosNotaEntrega = {
+      codigo: d.codigo,
+      viagem: ep ? `Entrega #${ep.numero_entrega}` : null,
+      cliente_nome: d.clientes?.nome || 'Cliente',
+      cliente_telefone: d.clientes?.telefone || null,
+      recebedor: d.clientes?.recebedor || null,
+      endereco: end,
+      data_entrega: ep?.data_entrega || d.data_entrega,
+      periodo_entrega: d.periodo_entrega || null,
+      motorista: mot?.nome || null,
+      veiculo: mot?.veiculo || null,
+      itens: itensNota,
+      total,
+      valor_pago: pago,
+      a_cobrar: Math.max(0, total - pago),
+      condicao_pagamento: d.condicao_pagamento || null,
+      vencimento: d.vencimento || null,
+      forma_pagamento: d.forma_pagamento || null,
+      observacoes: obs || null,
+      qr_mapa: qr,
+      logo: logoBase64 || null,
+    };
+    const folhas = qual === 'motorista' ? [folhaMotorista(dados)]
+      : qual === 'cliente' ? [folhaCliente(dados)]
+      : [folhaMotorista(dados), folhaCliente(dados)];
+    const titulo = `${qual === 'cliente' ? 'Nota do cliente' : qual === 'motorista' ? 'Nota do motorista' : 'Notas de entrega'} ${d.codigo}${ep ? ' #' + ep.numero_entrega : ''}`;
+    printWindow.document.open();
+    printWindow.document.write(documentoNotas(titulo, folhas));
+    printWindow.document.close();
+    setTimeout(() => printWindow.print(), 300);
   };
 
   // Perdido = status 'cancelado' + motivo. Sai da regua de follow-up sozinho
@@ -6193,6 +6261,35 @@ export default function OrcamentoApp() {  // Auth state
                         </div>
                       </div>
                     )}
+
+                    {/* Notas de entrega: motorista (carga, rota, cobranca) e cliente (instrucoes) */}
+                    {orcamentoDetalhe.tipo_entrega === 'entrega' && (() => {
+                      const viagens = entregasParciais.filter(ep => ep.status === 'programada');
+                      const linhas: Array<{ rotulo: string | null; ep?: EntregaParcial }> = viagens.length > 0
+                        ? viagens.map(ep => ({ rotulo: `Entrega #${ep.numero_entrega}${ep.data_entrega ? ` (${new Date(ep.data_entrega + 'T12:00:00').toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' })})` : ''}`, ep }))
+                        : [{ rotulo: null }];
+                      return (
+                        <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-3">
+                          <h3 className="font-bold text-blue-900 text-sm mb-1">📝 Notas de entrega</h3>
+                          <p className="text-[11px] text-blue-800 mb-2">Motorista: carga, endereço com QR, o que cobrar e canhoto. Cliente: detalhes e instruções para receber.</p>
+                          <div className="space-y-2">
+                            {linhas.map(l => (
+                              <div key={l.ep?.id || 'pedido'}>
+                                {l.rotulo && <p className="text-[11px] font-semibold text-blue-900 mb-1">{l.rotulo}</p>}
+                                <div className="grid grid-cols-3 gap-1.5">
+                                  <button onClick={() => imprimirNotasEntrega(orcamentoDetalhe, 'motorista', l.ep)}
+                                    className="bg-blue-700 text-white py-2 rounded-xl font-semibold hover:bg-blue-800 transition text-xs">🚚 Motorista</button>
+                                  <button onClick={() => imprimirNotasEntrega(orcamentoDetalhe, 'cliente', l.ep)}
+                                    className="border border-blue-300 bg-white text-blue-800 py-2 rounded-xl font-semibold hover:bg-blue-50 transition text-xs">👷 Cliente</button>
+                                  <button onClick={() => imprimirNotasEntrega(orcamentoDetalhe, 'ambas', l.ep)}
+                                    className="border border-blue-300 bg-white text-blue-800 py-2 rounded-xl font-semibold hover:bg-blue-50 transition text-xs">🖨️ As duas</button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                     {/* Enviar para o cliente */}
                     <div className="rounded-xl border border-gray-200 p-3">
