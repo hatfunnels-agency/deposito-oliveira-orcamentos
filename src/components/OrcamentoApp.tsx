@@ -3,6 +3,7 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { supabaseBrowser } from '@/lib/supabase-client';
 import CalculadoraFerroModal from './CalculadoraFerroModal';
+import { tabelaSapataDoCatalogo } from '@/lib/sapata';
 import { parseNomeFerragem, precoFerragemPorMetro } from '@/lib/ferragem-preco';
 import CalculadoraMadeiraModal from './CalculadoraMadeiraModal';
 // Laje sob medida saiu de linha em 12/2026 (so avulsos: tela, trelica, lajota,
@@ -20,6 +21,8 @@ import TipoProfissional from './TipoProfissional';
 import ContatosCliente from './ContatosCliente';
 import AssistenteTecnico from './AssistenteTecnico';
 import { montarAvisoEntrega, PERIODO_LABEL, type PeriodoEntrega } from '@/lib/aviso-entrega';
+import QRCode from 'qrcode';
+import { documentoNotas, folhaCliente, folhaMotorista, linkMapa, type DadosNotaEntrega } from '@/lib/notas-entrega';
 import SeletorPeriodo from './SeletorPeriodo';
 import { Menu, LogOut } from 'lucide-react';
 import { TAGS_VALIDAS } from '@/lib/tags';
@@ -487,7 +490,10 @@ function imprimirOrdensFerragem(pedidos: Array<Record<string, unknown>>): void {
       produto_id: it.produto_id as string | number | null | undefined,
     }));
     const lista = itensFerro.length > 0 ? itensFerro : itens;
-    const totalPecas = lista.reduce((acc, it) => acc + (Number(it.quantidade) || 0), 0);
+    // Sapata vai em unidades: nao soma nos metros das pecas.
+    const ehSapataIt = (it: Record<string, unknown>) => /sapata/i.test(String(it.produto_nome || ''));
+    const totalPecas = lista.filter(it => !ehSapataIt(it)).reduce((acc, it) => acc + (Number(it.quantidade) || 0), 0);
+    const totalSapatas = lista.filter(ehSapataIt).reduce((acc, it) => acc + (Number(it.quantidade) || 0), 0);
     const prazoRaw = (f.data_entrega || f.data_retirada) as string | null;
     let prazo = '—';
     if (prazoRaw) {
@@ -506,7 +512,7 @@ function imprimirOrdensFerragem(pedidos: Array<Record<string, unknown>>): void {
         <td class="chk"></td>
         <td class="desc">
           <div class="main">${escapeHtml(main)}</div>
-          ${estribo ? `<span class="tag estribo">Estribo ${escapeHtml(estribo)}</span>` : '<span class="tag alerta">SEM ESPAÇAMENTO — CONFERIR</span>'}
+          ${estribo ? `<span class="tag estribo">Estribo ${escapeHtml(estribo)}</span>` : (ehSapataIt(it) ? '' : '<span class="tag alerta">SEM ESPAÇAMENTO — CONFERIR</span>')}
           ${obs ? `<span class="tag obs">Obs: ${escapeHtml(obs)}</span>` : ''}
         </td>
         <td class="qtd">${qtd % 1 === 0 ? qtd : qtd.toFixed(2)} ${escapeHtml(unidade)}</td>
@@ -526,10 +532,10 @@ function imprimirOrdensFerragem(pedidos: Array<Record<string, unknown>>): void {
         </div>
       </div>
       <table>
-        <thead><tr><th class="chk">Feito</th><th>Peça a produzir</th><th class="qtd">Metros</th></tr></thead>
+        <thead><tr><th class="chk">Feito</th><th>Peça a produzir</th><th class="qtd">Qtd</th></tr></thead>
         <tbody>${linhas}</tbody>
       </table>
-      <div class="rodape">${lista.length} tipo(s) de peça • ${totalPecas % 1 === 0 ? totalPecas : totalPecas.toFixed(2)}m no total</div>
+      <div class="rodape">${lista.length} tipo(s) de peça • ${totalPecas % 1 === 0 ? totalPecas : totalPecas.toFixed(2)}m no total${totalSapatas > 0 ? ` • ${totalSapatas} sapata(s)` : ''}</div>
     </section>`;
   }).join('');
 
@@ -643,6 +649,13 @@ export default function OrcamentoApp() {  // Auth state
   const [enderecoViaCEP, setEnderecoViaCEP] = useState('');
   const [salvandoOrcamento, setSalvandoOrcamento] = useState(false);
   const [descontoCustom, setDescontoCustom] = useState<number>(0); // sempre em %; valor efetivo aplicado
+  // Frete opcional (dez/2026): o deposito nao cobra de todos. 0 = sem frete.
+  // So vale quando tipoEntrega='entrega'. A sugestao vem de /api/frete
+  // (custo real de uma viagem dedicada, pela distancia).
+  const [valorFrete, setValorFrete] = useState<number>(0);
+  const [freteSugestao, setFreteSugestao] = useState<{ frete_sugerido: number; custo_estimado: number; distancia_km: number; duracao_min: number; dentro_area: boolean; dentro_raio_gratis: boolean } | null>(null);
+  const [calculandoFrete, setCalculandoFrete] = useState(false);
+  const [erroSugestaoFrete, setErroSugestaoFrete] = useState('');
   const [descontoModo, setDescontoModo] = useState<'pct' | 'valor'>('pct');
   const [descontoValorInput, setDescontoValorInput] = useState<number>(0); // valor em R$ quando modo=valor
   const [mostrarSimulador, setMostrarSimulador] = useState(false);
@@ -1402,7 +1415,7 @@ export default function OrcamentoApp() {  // Auth state
     });
   };
 
-  const adicionarItensAvulsos = (itens: Array<{nome: string; quantidade: number; preco: number; preco_custo?: number; especificacoes?: string; detalhamento_ferro?: Array<{ tipo_ferro: string; metros: number }>}>) => {
+  const adicionarItensAvulsos = (itens: Array<{nome: string; quantidade: number; preco: number; preco_custo?: number; especificacoes?: string; unidade?: string; detalhamento_ferro?: Array<{ tipo_ferro: string; metros: number }>}>) => {
     itens.forEach(item => {
       const produtoAvulso: Produto = {
         id: 'ferro-' + Date.now() + '-' + Math.random().toString(36).slice(2,7),
@@ -1412,7 +1425,8 @@ export default function OrcamentoApp() {  // Auth state
         estoque: 0,
         estoque_minimo: 0,
         abaixo_minimo: false,
-        unidade: 'm',
+        // Pecas (coluna/viga...) vao em metros; sapata vai em unidade.
+        unidade: item.unidade || 'm',
         categoria: 'Ferro',
         codigo: '',
       };
@@ -1501,10 +1515,51 @@ export default function OrcamentoApp() {  // Auth state
   const getQuantidade = (produtoId: string) => itens.find(i => i.produto.id === produtoId)?.quantidade || 0;
 
   const subtotal = itens.reduce((acc, item) => acc + ((item.preco_custom ?? item.produto.preco) * item.quantidade), 0);
-  // Frete removido do orcamento (deposito nao cobra mais frete).
-  const totalFrete = 0;
+  // Frete opcional: soma DEPOIS do desconto (desconto e so sobre produtos).
+  const totalFrete = tipoEntrega === 'entrega' && valorFrete > 0 ? Math.round(valorFrete * 100) / 100 : 0;
   const total = subtotal;
-  const totalFinal = descontoCustom > 0 ? total * (1 - descontoCustom / 100) : total;
+  const totalProdutosFinal = descontoCustom > 0 ? total * (1 - descontoCustom / 100) : total;
+  const totalFinal = totalProdutosFinal + totalFrete;
+
+  // Sugestao de frete pelo endereco selecionado no form (o mesmo que vai no
+  // pedido). Monta o texto do endereco e pede a distancia ao /api/frete.
+  const calcularSugestaoFrete = async () => {
+    const montar = (e: { rua?: string | null; numero?: string | null; bairro?: string | null; cidade?: string | null; estado?: string | null; cep?: string | null }) =>
+      [e.rua && e.numero ? `${e.rua}, ${e.numero}` : e.rua, e.bairro, e.cidade && e.estado ? `${e.cidade} - ${e.estado}` : e.cidade, e.cep]
+        .filter(Boolean).join(', ');
+    let enderecoTxt = '';
+    const existente = modoEndereco === 'existente' && enderecoIdSelecionado
+      ? enderecosDoCliente.find(e => e.id === enderecoIdSelecionado)
+      : undefined;
+    if (existente) enderecoTxt = montar(existente);
+    else if (modoEndereco === 'novo' && enderecoNovoForm.rua.trim()) enderecoTxt = montar(enderecoNovoForm);
+    else if (ruaDestino.trim()) enderecoTxt = montar({ rua: ruaDestino, numero: numeroEndereco, bairro: bairroDestino, cidade: cidadeDestino, estado: estadoDestino, cep: cepDestino });
+    const cepSo = cepDestino.replace(/\D/g, '');
+    if (!enderecoTxt && cepSo.length !== 8) {
+      setErroSugestaoFrete('Escolha o endereço de entrega primeiro.');
+      return;
+    }
+    setCalculandoFrete(true);
+    setErroSugestaoFrete('');
+    try {
+      const res = await fetch('/api/frete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(enderecoTxt ? { endereco: enderecoTxt } : { cep: cepSo }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || typeof data.frete_sugerido !== 'number') {
+        setFreteSugestao(null);
+        setErroSugestaoFrete(data.error || 'Não foi possível calcular a distância.');
+        return;
+      }
+      setFreteSugestao(data);
+    } catch {
+      setErroSugestaoFrete('Erro ao calcular o frete.');
+    } finally {
+      setCalculandoFrete(false);
+    }
+  };
 
   // No modo R$ o desconto e um VALOR fixo. O total aplica sempre a %, entao
   // a % precisa acompanhar o total — senao R$ 50 digitado vira "4,35%" e,
@@ -1546,7 +1601,9 @@ export default function OrcamentoApp() {  // Auth state
   // Itens da calculadora carregam detalhamento_ferro e tem quantidade em
   // metros; nao somar o detalhamento (isso e o ferro total, nao a peca).
   const metrosFerragemCarrinho = itens.reduce((s, it) => {
-    const ehFerragem = Boolean((it as { detalhamento_ferro?: unknown[] }).detalhamento_ferro);
+    // Sapata da calculadora tem detalhamento mas quantidade em unidades: nao
+    // e metro linear de peca, entao fica fora (mesma regra da fila).
+    const ehFerragem = Boolean((it as { detalhamento_ferro?: unknown[] }).detalhamento_ferro) && it.produto.unidade === 'm';
     return s + (ehFerragem ? (Number(it.quantidade) || 0) : 0);
   }, 0);
 
@@ -1653,6 +1710,9 @@ export default function OrcamentoApp() {  // Auth state
     setDescontoCustom(0);
     setDescontoValorInput(0);
     setDescontoModo('pct');
+    setValorFrete(0);
+    setFreteSugestao(null);
+    setErroSugestaoFrete('');
     setSugestoesEndereco([]);
     setMostrandoSugestoes(false);
     setErroFrete('');
@@ -1732,7 +1792,7 @@ export default function OrcamentoApp() {  // Auth state
         // No modo R$ grava o valor DIGITADO (em centavos), nao total-totalFinal:
         // ruido de ponto flutuante quebraria a deteccao do modo ao reabrir.
         desconto_valor: descontoCustom > 0
-          ? (descontoModo === 'valor' ? Math.round(descontoValorInput * 100) / 100 : (total - totalFinal))
+          ? (descontoModo === 'valor' ? Math.round(descontoValorInput * 100) / 100 : (total - totalProdutosFinal))
           : 0,
         data_entrega: tipoEntrega === 'entrega' && dataEntrega ? dataEntrega : null,
         periodo_entrega: tipoEntrega === 'entrega' && dataEntrega && periodoEntrega ? periodoEntrega : null,
@@ -1960,8 +2020,8 @@ export default function OrcamentoApp() {  // Auth state
       '*Produtos:*',
       ...itensTxt,
       '',
-      Number(d.valor_frete) > 0 ? `Frete: R$ ${formatBRL(Number(d.valor_frete))}` : null,
       ...linhasDesconto(d.desconto_valor, d.desconto_percentual),
+      Number(d.valor_frete) > 0 ? `🚚 Frete: R$ ${formatBRL(Number(d.valor_frete))}` : null,
       `*TOTAL: R$ ${formatBRL(d.total)}*`,
       d.forma_pagamento ? `*Pagamento:* ${formas[d.forma_pagamento] || d.forma_pagamento}` : null,
       SEP,
@@ -2011,6 +2071,7 @@ export default function OrcamentoApp() {  // Auth state
         ...detalhe.orcamento_itens.map(i => formatarItem(i.produto_nome, Number(i.quantidade), i.unidade, Number(i.subtotal))),
         '',
         ...linhasDesconto(detalhe.desconto_valor, detalhe.desconto_percentual),
+        Number(detalhe.valor_frete) > 0 ? `🚚 Frete: R$ ${formatBRL(Number(detalhe.valor_frete))}` : '',
         `*TOTAL: R$ ${formatBRL(detalhe.total)}*`,
         'Em até 3x sem juros',
         '',
@@ -2047,9 +2108,10 @@ export default function OrcamentoApp() {  // Auth state
         (i.preco_custom ?? i.produto.preco) * i.quantidade,
       )),
       '',
-      ...(totalFinal < subtotal - 0.005
-        ? linhasDesconto(subtotal - totalFinal, subtotal > 0 ? ((subtotal - totalFinal) / subtotal) * 100 : 0)
+      ...(totalProdutosFinal < subtotal - 0.005
+        ? linhasDesconto(subtotal - totalProdutosFinal, subtotal > 0 ? ((subtotal - totalProdutosFinal) / subtotal) * 100 : 0)
         : []),
+      totalFrete > 0 ? `🚚 Frete: R$ ${formatBRL(totalFrete)}` : '',
       `*TOTAL: R$ ${formatBRL(totalFinal)}*`,
       'Em até 3x sem juros',
       '',
@@ -2227,7 +2289,9 @@ export default function OrcamentoApp() {  // Auth state
     const tel = d ? (d.clientes?.telefone || '') : whatsappCliente;
     const cod = d ? d.codigo : (orcamentoSalvo?.codigo || '');
     const sub = d ? d.subtotal : subtotal;
-    const tot = d ? d.total : total;
+    const tot = d ? d.total : totalFinal;
+    const freteImp = d ? (Number(d.valor_frete) || 0) : totalFrete;
+    const descontoImp = d ? (Number(d.desconto_valor) || 0) : Math.max(0, subtotal - totalProdutosFinal);
     const tipo = d ? d.tipo_entrega : tipoEntrega;
     // Prefere endereco_completo (REAL do pedido, Step 2). Fallback pro
     // legacy clientes.endereco em orfaos (endereco_completo NULL).
@@ -2301,7 +2365,7 @@ export default function OrcamentoApp() {  // Auth state
         + 'A equipe não faz o armazenamento do material na obra.</div>'
       : '';
 
-    const htmlImp = `<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Orçamento ${cod}</title><style>@page{size:A4 portrait;margin:12mm}*{box-sizing:border-box}body{font-family:Arial,sans-serif;font-size:15px;color:#333;margin:0;padding:0}.hdr{display:flex;align-items:center;gap:16px;margin-bottom:12px}.hdr img{height:64px;width:auto}.hdr h1{margin:0;font-size:22px;color:#F7941D}.hdr p{margin:3px 0;color:#666;font-size:13px}hr{border:none;border-top:2px solid #F7941D;margin:10px 0}.ig{display:grid;grid-template-columns:1fr 1fr;gap:4px 20px;margin:8px 0}.ir{font-size:14px;line-height:1.8}.full{grid-column:1/-1}table{width:100%;border-collapse:collapse;margin:10px 0;font-size:14px}th{background:#F7941D;color:white;padding:8px 10px;text-align:left}td{padding:7px 10px;border-bottom:1px solid #eee}.tr{text-align:right}.tc{text-align:center}tfoot td{font-weight:bold;border-top:2px solid #F7941D;border-bottom:none}.totrow td{font-size:20px;color:#F7941D;padding:8px 10px}.pagto{margin:10px 0;padding:10px 14px;border:1px solid #ddd;border-radius:6px;background:#fffbf0;font-size:14px}.pagto-row{margin:4px 0;font-size:13px}.pagto-row b{color:#333}.ftr{margin-top:10px;padding-top:8px;border-top:1px solid #ddd;font-size:12px;color:#999;text-align:center}.fabrica{margin:12px 0;border:2px solid #333;border-radius:6px;padding:10px 14px;background:#f7f7f7;page-break-inside:avoid}.fabrica-t{font-weight:bold;font-size:14px;letter-spacing:.5px;margin-bottom:8px;color:#111}.fabrica-item{margin-bottom:8px;padding-bottom:8px;border-bottom:1px dashed #ccc;font-size:13px}.fabrica-item:last-of-type{border-bottom:none;margin-bottom:0;padding-bottom:0}.fabrica-g{display:grid;grid-template-columns:1fr 1fr;gap:2px 16px;margin-top:4px;font-size:12px;color:#444}.fabrica-alerta{margin-top:6px;padding:5px 8px;background:#ffe5e5;border:1px solid #d33;border-radius:4px;color:#a00;font-weight:bold;font-size:12px}.fabrica-aviso{margin-top:8px;padding-top:6px;border-top:1px solid #ccc;font-size:11px;color:#666;font-style:italic}.callout{margin:7px 0;padding:7px 12px;border:1px solid #eee;border-left-width:3px;border-radius:5px;font-size:13.5px;line-height:1.4;background:#fafafa;color:#374151}.callout .clabel{font-weight:700}.obs-box{border-left-color:#F7941D}.pay-ok{border-left-color:#16a34a;color:#15803d}.pay-cobrar{border-left-color:#d97706;color:#92400e}.pay-prazo{border-left-color:#ca8a04;color:#a16207}.cond-entrega{border-left-color:#334155;page-break-inside:avoid}</style></head><body><div class="hdr"><img src="${logoBase64||'/logo.png'}" alt="Logo"/><div><h1>Depósito Oliveira</h1><p>Materiais de Construção</p><p>Av. Inocêncio Seráfico, 4020 - Centro | Carapicuíba - SP, 06380-021</p><p>Tel: (11) 4187-1801</p></div></div><hr/><div class="ig">${cod?'<div class="ir"><b>Código:</b> '+cod+'</div>':''}<div class="ir"><b>Data:</b> ${dataCriacao}</div><div class="ir"><b>Cliente:</b> ${nome}</div>${tel?'<div class="ir"><b>Telefone:</b> '+tel+'</div>':''}<div class="ir"><b>Entrega:</b> ${tipo==='entrega'?'Entrega no endereço':'Retirada na loja'}</div>${tipo==='entrega'&&end?'<div class="ir full"><b>Endereço:</b> '+end+'</div>':''}${dataEnt?'<div class="ir"><b>Data entrega:</b> '+new Date(dataEnt+'T12:00:00').toLocaleDateString('pt-BR')+'</div>':''}${dataRet?'<div class="ir"><b>Data retirada:</b> '+new Date(dataRet+'T12:00:00').toLocaleDateString('pt-BR')+'</div>':''}</div>${situacaoEntregaImp}${obsBoxImp}${payBoxImp}<table><thead><tr><th>Produto</th><th class="tc">Qtd</th><th class="tc">Un</th><th class="tr">Unit.</th><th class="tr">Total</th></tr></thead><tbody>${itensHtml}</tbody><tfoot><tr><td colspan="4" class="tr">Subtotal:</td><td class="tr">R$ ${formatBRL(sub)}</td></tr><tr class="totrow"><td colspan="4" class="tr">TOTAL:</td><td class="tr">R$ ${formatBRL(tot)}</td></tr></tfoot></table><div class="pagto"><div class="pagto-row"><b>&#128181; À vista (PIX/dinheiro):</b> R$ ${formatBRL(tot)}</div><div class="pagto-row"><b>&#128179; Cartão até 3x sem juros:</b> ${semJurosImp}</div><div class="pagto-row"><b>&#128179; Cartão 4x-6x (+8%):</b> ${comAcrescimoImp}</div></div>${blocoFabrica}${condEntregaImp}<div class="ftr">Orçamento válido por 7 dias &middot; Sujeito à disponibilidade de estoque</div></body></html>`;
+    const htmlImp = `<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Orçamento ${cod}</title><style>@page{size:A4 portrait;margin:12mm}*{box-sizing:border-box}body{font-family:Arial,sans-serif;font-size:15px;color:#333;margin:0;padding:0}.hdr{display:flex;align-items:center;gap:16px;margin-bottom:12px}.hdr img{height:64px;width:auto}.hdr h1{margin:0;font-size:22px;color:#F7941D}.hdr p{margin:3px 0;color:#666;font-size:13px}hr{border:none;border-top:2px solid #F7941D;margin:10px 0}.ig{display:grid;grid-template-columns:1fr 1fr;gap:4px 20px;margin:8px 0}.ir{font-size:14px;line-height:1.8}.full{grid-column:1/-1}table{width:100%;border-collapse:collapse;margin:10px 0;font-size:14px}th{background:#F7941D;color:white;padding:8px 10px;text-align:left}td{padding:7px 10px;border-bottom:1px solid #eee}.tr{text-align:right}.tc{text-align:center}tfoot td{font-weight:bold;border-top:2px solid #F7941D;border-bottom:none}.totrow td{font-size:20px;color:#F7941D;padding:8px 10px}.pagto{margin:10px 0;padding:10px 14px;border:1px solid #ddd;border-radius:6px;background:#fffbf0;font-size:14px}.pagto-row{margin:4px 0;font-size:13px}.pagto-row b{color:#333}.ftr{margin-top:10px;padding-top:8px;border-top:1px solid #ddd;font-size:12px;color:#999;text-align:center}.fabrica{margin:12px 0;border:2px solid #333;border-radius:6px;padding:10px 14px;background:#f7f7f7;page-break-inside:avoid}.fabrica-t{font-weight:bold;font-size:14px;letter-spacing:.5px;margin-bottom:8px;color:#111}.fabrica-item{margin-bottom:8px;padding-bottom:8px;border-bottom:1px dashed #ccc;font-size:13px}.fabrica-item:last-of-type{border-bottom:none;margin-bottom:0;padding-bottom:0}.fabrica-g{display:grid;grid-template-columns:1fr 1fr;gap:2px 16px;margin-top:4px;font-size:12px;color:#444}.fabrica-alerta{margin-top:6px;padding:5px 8px;background:#ffe5e5;border:1px solid #d33;border-radius:4px;color:#a00;font-weight:bold;font-size:12px}.fabrica-aviso{margin-top:8px;padding-top:6px;border-top:1px solid #ccc;font-size:11px;color:#666;font-style:italic}.callout{margin:7px 0;padding:7px 12px;border:1px solid #eee;border-left-width:3px;border-radius:5px;font-size:13.5px;line-height:1.4;background:#fafafa;color:#374151}.callout .clabel{font-weight:700}.obs-box{border-left-color:#F7941D}.pay-ok{border-left-color:#16a34a;color:#15803d}.pay-cobrar{border-left-color:#d97706;color:#92400e}.pay-prazo{border-left-color:#ca8a04;color:#a16207}.cond-entrega{border-left-color:#334155;page-break-inside:avoid}</style></head><body><div class="hdr"><img src="${logoBase64||'/logo.png'}" alt="Logo"/><div><h1>Depósito Oliveira</h1><p>Materiais de Construção</p><p>Av. Inocêncio Seráfico, 4020 - Centro | Carapicuíba - SP, 06380-021</p><p>Tel: (11) 4187-1801</p></div></div><hr/><div class="ig">${cod?'<div class="ir"><b>Código:</b> '+cod+'</div>':''}<div class="ir"><b>Data:</b> ${dataCriacao}</div><div class="ir"><b>Cliente:</b> ${nome}</div>${tel?'<div class="ir"><b>Telefone:</b> '+tel+'</div>':''}<div class="ir"><b>Entrega:</b> ${tipo==='entrega'?'Entrega no endereço':'Retirada na loja'}</div>${tipo==='entrega'&&end?'<div class="ir full"><b>Endereço:</b> '+end+'</div>':''}${dataEnt?'<div class="ir"><b>Data entrega:</b> '+new Date(dataEnt+'T12:00:00').toLocaleDateString('pt-BR')+'</div>':''}${dataRet?'<div class="ir"><b>Data retirada:</b> '+new Date(dataRet+'T12:00:00').toLocaleDateString('pt-BR')+'</div>':''}</div>${situacaoEntregaImp}${obsBoxImp}${payBoxImp}<table><thead><tr><th>Produto</th><th class="tc">Qtd</th><th class="tc">Un</th><th class="tr">Unit.</th><th class="tr">Total</th></tr></thead><tbody>${itensHtml}</tbody><tfoot><tr><td colspan="4" class="tr">Subtotal:</td><td class="tr">R$ ${formatBRL(sub)}</td></tr>${descontoImp>0.005?'<tr><td colspan="4" class="tr">Desconto:</td><td class="tr">− R$ '+formatBRL(descontoImp)+'</td></tr>':''}${freteImp>0?'<tr><td colspan="4" class="tr">Frete:</td><td class="tr">R$ '+formatBRL(freteImp)+'</td></tr>':''}<tr class="totrow"><td colspan="4" class="tr">TOTAL:</td><td class="tr">R$ ${formatBRL(tot)}</td></tr></tfoot></table><div class="pagto"><div class="pagto-row"><b>&#128181; À vista (PIX/dinheiro):</b> R$ ${formatBRL(tot)}</div><div class="pagto-row"><b>&#128179; Cartão até 3x sem juros:</b> ${semJurosImp}</div><div class="pagto-row"><b>&#128179; Cartão 4x-6x (+8%):</b> ${comAcrescimoImp}</div></div>${blocoFabrica}${condEntregaImp}<div class="ftr">Orçamento válido por 7 dias &middot; Sujeito à disponibilidade de estoque</div></body></html>`;
     printWindow.document.write(htmlImp);
     printWindow.document.close();
     setTimeout(() => printWindow.print(), 250);
@@ -2341,6 +2405,72 @@ export default function OrcamentoApp() {  // Auth state
     printWindow.document.write(html);
     printWindow.document.close();
     setTimeout(() => printWindow.print(), 250);
+  };
+
+  // Notas de entrega (14/12/2026): folha do MOTORISTA (carga, endereco com QR,
+  // o que cobrar, passo a passo e canhoto) e folha do CLIENTE (detalhes da
+  // entrega e instrucoes). Com viagem (entrega parcial) sai so o que vai nela;
+  // sem viagem sai o que falta entregar do pedido. Textos em lib/notas-entrega.
+  const imprimirNotasEntrega = async (d: OrcamentoDetalhe, qual: 'motorista' | 'cliente' | 'ambas', ep?: EntregaParcial) => {
+    // Abre a janela ANTES do await, senao o navegador bloqueia o pop-up.
+    const printWindow = window.open('', '_blank');
+    if (!printWindow) { alert('Permita pop-ups para imprimir as notas.'); return; }
+    printWindow.document.write('<p style="font-family:Arial;padding:20px">Preparando as notas...</p>');
+    const ec = d.endereco_completo;
+    const end = ec
+      ? [[ec.rua, ec.numero ? `nº ${ec.numero}` : ''].filter(Boolean).join(', '), ec.complemento, ec.bairro, ec.cidade ? `${ec.cidade}-${ec.estado || ''}` : ''].filter(Boolean).join(' - ')
+      : [[d.clientes?.endereco, d.clientes?.numero ? `nº ${d.clientes.numero}` : ''].filter(Boolean).join(', '), d.clientes?.complemento, d.clientes?.bairro, d.clientes?.cidade ? `${d.clientes.cidade}-${d.clientes.estado || ''}` : ''].filter(Boolean).join(' - ');
+    let itensNota: DadosNotaEntrega['itens'];
+    if (ep) {
+      itensNota = ep.entregas_parciais_itens.map(x => ({ nome: x.orcamento_itens?.produto_nome || '—', quantidade: Number(x.quantidade) || 0, unidade: x.orcamento_itens?.unidade || '' }));
+    } else {
+      const faltam = d.orcamento_itens
+        .map(i => ({ nome: i.produto_nome, quantidade: Number(i.quantidade) - (Number(i.quantidade_entregue) || 0), unidade: i.unidade }))
+        .filter(i => i.quantidade > 1e-9);
+      itensNota = faltam.length > 0 ? faltam : d.orcamento_itens.map(i => ({ nome: i.produto_nome, quantidade: Number(i.quantidade), unidade: i.unidade }));
+    }
+    const total = Number(d.total) || 0;
+    const pago = Number(d.valor_pago) || 0;
+    const mot = d.motorista_id ? motoristas.find(m => m.id === d.motorista_id) : undefined;
+    // Obs sem o bloco FERRAGEM (vai pro romaneio da fabrica).
+    const rawObs = (ep?.observacoes ? ep.observacoes + (d.observacoes ? ' · ' : '') : '') + (d.observacoes || '');
+    const iFerr = rawObs.indexOf('FERRAGEM:');
+    const obs = (iFerr >= 0 ? rawObs.substring(0, iFerr) : rawObs).trim();
+    const destinoMapa = ec?.lat != null && ec?.lng != null ? `${ec.lat},${ec.lng}` : end;
+    let qr: string | null = null;
+    if (destinoMapa) {
+      try { qr = await QRCode.toDataURL(linkMapa(destinoMapa), { margin: 1, width: 220 }); } catch { qr = null; }
+    }
+    const dados: DadosNotaEntrega = {
+      codigo: d.codigo,
+      viagem: ep ? `Entrega #${ep.numero_entrega}` : null,
+      cliente_nome: d.clientes?.nome || 'Cliente',
+      cliente_telefone: d.clientes?.telefone || null,
+      recebedor: d.clientes?.recebedor || null,
+      endereco: end,
+      data_entrega: ep?.data_entrega || d.data_entrega,
+      periodo_entrega: d.periodo_entrega || null,
+      motorista: mot?.nome || null,
+      veiculo: mot?.veiculo || null,
+      itens: itensNota,
+      total,
+      valor_pago: pago,
+      a_cobrar: Math.max(0, total - pago),
+      condicao_pagamento: d.condicao_pagamento || null,
+      vencimento: d.vencimento || null,
+      forma_pagamento: d.forma_pagamento || null,
+      observacoes: obs || null,
+      qr_mapa: qr,
+      logo: logoBase64 || null,
+    };
+    const folhas = qual === 'motorista' ? [folhaMotorista(dados)]
+      : qual === 'cliente' ? [folhaCliente(dados)]
+      : [folhaMotorista(dados), folhaCliente(dados)];
+    const titulo = `${qual === 'cliente' ? 'Nota do cliente' : qual === 'motorista' ? 'Nota do motorista' : 'Notas de entrega'} ${d.codigo}${ep ? ' #' + ep.numero_entrega : ''}`;
+    printWindow.document.open();
+    printWindow.document.write(documentoNotas(titulo, folhas));
+    printWindow.document.close();
+    setTimeout(() => printWindow.print(), 300);
   };
 
   // Perdido = status 'cancelado' + motivo. Sai da regua de follow-up sozinho
@@ -2905,6 +3035,9 @@ export default function OrcamentoApp() {  // Auth state
     // 4,371584699...%, e 5% vira R$ 114,70000000000027.
     const redondo = (n: number) => Math.abs(n * 100 - Math.round(n * 100)) < 1e-6;
     setDescontoModo(valorSalvo > 0 && redondo(valorSalvo) && !redondo(pctSalvo) ? 'valor' : 'pct');
+    setValorFrete(Number(detalhe.valor_frete) || 0);
+    setFreteSugestao(null);
+    setErroSugestaoFrete('');
     setStatusPedidoForm(detalhe.status || 'orcamento');
     setCondicaoPagamentoForm(detalhe.condicao_pagamento || 'a_vista');
     setVencimentoForm(detalhe.vencimento || '');
@@ -4539,8 +4672,48 @@ export default function OrcamentoApp() {  // Auth state
               <div className="bg-white rounded-xl shadow-sm border border-gray-100 p-4">
                 <h2 className="font-bold text-gray-800 mb-2">Resumo</h2>
                 <div className="flex justify-between text-sm text-gray-600 mb-1"><span>Subtotal ({itens.length} {itens.length === 1 ? 'item' : 'itens'})</span><span className="font-medium text-gray-800">R$ {formatBRL(subtotal)}</span></div>
-                {totalFinal < subtotal - 0.005 && (
-                  <div className="flex justify-between text-sm text-gray-600 mb-1"><span>Desconto</span><span className="font-medium text-green-700">− R$ {formatBRL(subtotal - totalFinal)}</span></div>
+                {totalProdutosFinal < subtotal - 0.005 && (
+                  <div className="flex justify-between text-sm text-gray-600 mb-1"><span>Desconto</span><span className="font-medium text-green-700">− R$ {formatBRL(subtotal - totalProdutosFinal)}</span></div>
+                )}
+                {tipoEntrega === 'entrega' && (
+                  <div className="mt-2 pt-2 border-t border-dashed border-gray-200">
+                    <div className="flex items-center justify-between gap-2 text-sm text-gray-600">
+                      <label htmlFor="valor-frete">Frete <span className="text-xs text-gray-400">(opcional)</span></label>
+                      <div className="flex items-center gap-1">
+                        <span className="text-xs text-gray-400">R$</span>
+                        <input id="valor-frete" type="number" min="0" step="5" inputMode="decimal"
+                          value={valorFrete || ''} placeholder="0"
+                          onChange={e => setValorFrete(Math.max(0, Number(e.target.value.replace(',', '.')) || 0))}
+                          className="w-24 text-right border border-gray-300 rounded-lg px-2 py-1 text-sm focus:outline-none focus:ring-2 focus:ring-[#F7941D]" />
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 mt-1">
+                      <button type="button" onClick={calcularSugestaoFrete} disabled={calculandoFrete}
+                        className="text-xs text-[#E8850A] underline disabled:opacity-50">
+                        {calculandoFrete ? 'Calculando...' : 'Sugerir valor pela distância'}
+                      </button>
+                      {valorFrete > 0 && (
+                        <button type="button" onClick={() => setValorFrete(0)} className="text-xs text-gray-400 underline">sem frete</button>
+                      )}
+                    </div>
+                    {erroSugestaoFrete && <p className="text-xs text-red-500 mt-1">{erroSugestaoFrete}</p>}
+                    {freteSugestao && (
+                      <div className="mt-1 text-xs text-gray-600 bg-orange-50 border border-orange-100 rounded-lg p-2">
+                        <div>{freteSugestao.distancia_km.toLocaleString('pt-BR')} km · ~{freteSugestao.duracao_min} min de ida</div>
+                        <div>Custo da viagem (ida e volta + descarga): <b>R$ {formatBRL(freteSugestao.custo_estimado)}</b></div>
+                        {!freteSugestao.dentro_area && <div className="text-red-600 font-medium">Fora da área de entrega (acima de 30 km)</div>}
+                        {freteSugestao.dentro_raio_gratis && <div className="text-green-700">Até 5 km: entrega grátis pela política atual</div>}
+                        <div className="flex items-center justify-between mt-1">
+                          <span>Sugerido: <b>R$ {formatBRL(freteSugestao.frete_sugerido)}</b></span>
+                          <button type="button" onClick={() => setValorFrete(freteSugestao.frete_sugerido)}
+                            className="px-2 py-0.5 rounded bg-[#F7941D] text-white font-medium">usar</button>
+                        </div>
+                      </div>
+                    )}
+                    {totalFrete > 0 && (
+                      <div className="flex justify-between text-sm text-gray-600 mt-1"><span>Frete</span><span className="font-medium text-gray-800">+ R$ {formatBRL(totalFrete)}</span></div>
+                    )}
+                  </div>
                 )}
                 <div className="flex justify-between items-baseline mt-2 pt-2 border-t border-gray-200"><span className="font-bold text-gray-800">Total</span><span className="font-bold text-2xl text-[#E8850A]">R$ {formatBRL(totalFinal)}</span></div>
               {/* Card pricing */}
@@ -6036,6 +6209,12 @@ export default function OrcamentoApp() {  // Auth state
                 </div>
                 <div className="px-4 py-2 border-b border-gray-100">
                   <div className="flex justify-between mb-1"><span className="text-sm text-gray-600">Subtotal:</span><span className="font-medium">R$ {formatBRL(orcamentoDetalhe.subtotal)}</span></div>
+                  {Number(orcamentoDetalhe.desconto_valor) > 0.005 && (
+                    <div className="flex justify-between mb-1"><span className="text-sm text-gray-600">Desconto:</span><span className="font-medium text-green-700">− R$ {formatBRL(Number(orcamentoDetalhe.desconto_valor))}</span></div>
+                  )}
+                  {Number(orcamentoDetalhe.valor_frete) > 0 && (
+                    <div className="flex justify-between mb-1"><span className="text-sm text-gray-600">Frete:</span><span className="font-medium">R$ {formatBRL(Number(orcamentoDetalhe.valor_frete))}</span></div>
+                  )}
                   <div className="flex justify-between mt-2 pt-2 border-t border-gray-200"><span className="font-bold text-lg">TOTAL:</span><span className="font-bold text-lg text-[#F7941D]">R$ {formatBRL(orcamentoDetalhe.total)}</span></div>
                 </div>
                 {/* Progresso de entrega (parciais) */}
@@ -6193,6 +6372,35 @@ export default function OrcamentoApp() {  // Auth state
                         </div>
                       </div>
                     )}
+
+                    {/* Notas de entrega: motorista (carga, rota, cobranca) e cliente (instrucoes) */}
+                    {orcamentoDetalhe.tipo_entrega === 'entrega' && (() => {
+                      const viagens = entregasParciais.filter(ep => ep.status === 'programada');
+                      const linhas: Array<{ rotulo: string | null; ep?: EntregaParcial }> = viagens.length > 0
+                        ? viagens.map(ep => ({ rotulo: `Entrega #${ep.numero_entrega}${ep.data_entrega ? ` (${new Date(ep.data_entrega + 'T12:00:00').toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' })})` : ''}`, ep }))
+                        : [{ rotulo: null }];
+                      return (
+                        <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-3">
+                          <h3 className="font-bold text-blue-900 text-sm mb-1">📝 Notas de entrega</h3>
+                          <p className="text-[11px] text-blue-800 mb-2">Motorista: carga, endereço com QR, o que cobrar e canhoto. Cliente: detalhes e instruções para receber.</p>
+                          <div className="space-y-2">
+                            {linhas.map(l => (
+                              <div key={l.ep?.id || 'pedido'}>
+                                {l.rotulo && <p className="text-[11px] font-semibold text-blue-900 mb-1">{l.rotulo}</p>}
+                                <div className="grid grid-cols-3 gap-1.5">
+                                  <button onClick={() => imprimirNotasEntrega(orcamentoDetalhe, 'motorista', l.ep)}
+                                    className="bg-blue-700 text-white py-2 rounded-xl font-semibold hover:bg-blue-800 transition text-xs">🚚 Motorista</button>
+                                  <button onClick={() => imprimirNotasEntrega(orcamentoDetalhe, 'cliente', l.ep)}
+                                    className="border border-blue-300 bg-white text-blue-800 py-2 rounded-xl font-semibold hover:bg-blue-50 transition text-xs">👷 Cliente</button>
+                                  <button onClick={() => imprimirNotasEntrega(orcamentoDetalhe, 'ambas', l.ep)}
+                                    className="border border-blue-300 bg-white text-blue-800 py-2 rounded-xl font-semibold hover:bg-blue-50 transition text-xs">🖨️ As duas</button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                     {/* Enviar para o cliente */}
                     <div className="rounded-xl border border-gray-200 p-3">
@@ -7031,6 +7239,7 @@ export default function OrcamentoApp() {  // Auth state
           onAdicionarItens={adicionarItensAvulsos}
           onClose={() => setShowCalculadoraFerro(false)}
           metrosJaNoPedido={metrosFerragemCarrinho}
+          tabelaSapata={tabelaSapataDoCatalogo(produtos)}
         />
       )}
       {showCalculadoraMadeira && (
