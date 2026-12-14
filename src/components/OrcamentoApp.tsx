@@ -5,7 +5,10 @@ import { supabaseBrowser } from '@/lib/supabase-client';
 import CalculadoraFerroModal from './CalculadoraFerroModal';
 import { parseNomeFerragem, precoFerragemPorMetro } from '@/lib/ferragem-preco';
 import CalculadoraMadeiraModal from './CalculadoraMadeiraModal';
-import CalculadoraLajeModal, { AVISO_LAJE, LARGURA_VIGOTA_M, calcularVigotas, ehVigota, type DetalhesLaje, type LinhaLaje } from './CalculadoraLajeModal';
+// Laje sob medida saiu de linha em 12/2026 (so avulsos: tela, trelica, lajota,
+// isopor). A calculadora nao e mais aberta; os helpers ficam pra reabrir e
+// imprimir pedidos antigos com laje_detalhes.
+import { AVISO_LAJE, LARGURA_VIGOTA_M, calcularVigotas, ehVigota, type DetalhesLaje } from './CalculadoraLajeModal';
 import FinanceiroTab from './FinanceiroTab';
 import { SeletorParcelas } from '@/components/financeiro/Comuns';
 import ClienteProfile from './ClienteProfile';
@@ -622,7 +625,6 @@ export default function OrcamentoApp() {  // Auth state
   // === CALCULADORA DE FERRO STATES ===
   const [showCalculadoraFerro, setShowCalculadoraFerro] = useState(false);
   const [showCalculadoraMadeira, setShowCalculadoraMadeira] = useState(false);
-  const [showCalculadoraLaje, setShowCalculadoraLaje] = useState(false);
   const [busca, setBusca] = useState('');
   const [categoriaSelecionada, setCategoriaSelecionada] = useState('Todas');
   const [abaAtiva, setAbaAtiva] = useState<AbaKey>('produtos');
@@ -1458,33 +1460,6 @@ export default function OrcamentoApp() {  // Auth state
     }]);
   };
 
-  // Calculadora de Laje (Batch D): a calculadora ja resolveu os produtos do
-  // catalogo, entao cada linha vira um item com id sintetico (dois ambientes
-  // com o mesmo kit nao se fundem) mas com produto_id_real preservado — assim
-  // preco, CMV e baixa de estoque seguem o fluxo normal. O kit e sob_demanda
-  // (nao baixa estoque); cimento/areia/pedra sao estocaveis e baixam certo.
-  const adicionarLajeCalculada = (linhas: LinhaLaje[]) => {
-    const novos: ItemOrcamento[] = linhas.map((l, idx) => ({
-      produto: {
-        id: 'laje-' + Date.now() + '-' + idx + '-' + Math.random().toString(36).slice(2, 7),
-        nome: l.nome,
-        preco: l.preco,
-        preco_custo: l.preco_custo,
-        estoque: 0,
-        estoque_minimo: 0,
-        abaixo_minimo: false,
-        unidade: l.unidade,
-        categoria: 'Laje',
-        codigo: '',
-      },
-      quantidade: l.quantidade,
-      preco_custom: l.preco,
-      produto_id_real: l.produto_id,
-      laje_detalhes: l.laje_detalhes,
-    }));
-    setItens(prev => [...prev, ...novos]);
-  };
-
   const removerItem = (produtoId: string) => {
     setItens(prev => {
       const existing = prev.find(i => i.produto.id === produtoId);
@@ -1780,7 +1755,7 @@ export default function OrcamentoApp() {  // Auth state
           // a FK de entregas_parciais_itens. Itens novos nao tem — viram INSERT.
           ...(i.orcamento_item_id ? { orcamento_item_id: i.orcamento_item_id } : {}),
           // Laje usa id sintetico na UI mas persiste o produto_id real
-          // (produto_id_real) — ver adicionarLajeCalculada.
+          // (produto_id_real), como a antiga Calculadora de Laje gravava.
           produto_id: i.produto_id_real ?? (i.avulso ? null : i.produto.id),
           produto_nome: i.produto.nome,
           quantidade: i.quantidade,
@@ -3966,12 +3941,6 @@ export default function OrcamentoApp() {  // Auth state
                 className="flex items-center gap-2 px-4 py-2 bg-amber-700 text-white rounded-lg hover:bg-amber-800 transition-colors font-medium text-sm"
               >
                 <span>&#x1FAB5;</span> Calculadora de Madeira
-              </button>
-              <button
-                onClick={() => setShowCalculadoraLaje(true)}
-                className="flex items-center gap-2 px-4 py-2 bg-slate-600 text-white rounded-lg hover:bg-slate-700 transition-colors font-medium text-sm"
-              >
-                <span>&#x1F9F1;</span> Laje
               </button>
               <button
                 onClick={() => { setPdvNome(''); setPdvTelefone(''); setPdvItens([]); setPdvStatusPagamento('pago'); setPdvFormaPagamento('pix'); setPdvParcelas(null); setPdvBusca(''); setMostrarPDV(true); }}
@@ -7069,13 +7038,6 @@ export default function OrcamentoApp() {  // Auth state
           produtos={produtos.filter(ehProdutoCalculadoraMadeira)}
           onAdicionar={adicionarMadeiraCalculada}
           onClose={() => setShowCalculadoraMadeira(false)}
-        />
-      )}
-      {showCalculadoraLaje && (
-        <CalculadoraLajeModal
-          produtos={produtos}
-          onAdicionar={adicionarLajeCalculada}
-          onClose={() => setShowCalculadoraLaje(false)}
         />
       )}
       </div>

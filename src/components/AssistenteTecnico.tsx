@@ -13,7 +13,7 @@ const CHAVE = 'depo:assistente-tecnico';
 const SUGESTOES = [
   'Quantas latas tem um metro de areia?',
   'Quantas telhas 2,44x1,10 para 40 m²?',
-  'Laje 3x4 de forro: qual kit e quanto de cimento?',
+  'Quantas telas pop para uma laje de 3x4?',
   'O que perguntar pra orçar coluna de ferro?',
   'Como marco uma entrega parcial?',
   'Medidas do tijolo baianão',
