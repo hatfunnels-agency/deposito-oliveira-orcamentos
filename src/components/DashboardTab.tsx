@@ -55,9 +55,21 @@ interface BreakdownItem {
   total: number;
 }
 
+interface DescontoData {
+  total: number;
+  no_pedido: number;
+  abaixo_tabela: number;
+  qtd_pedidos_com_desconto: number;
+  qtd_itens_abaixo_tabela: number;
+  pct_faturamento_bruto: number;
+  pct_pedidos_com_desconto: number;
+  top_produtos: Array<{ nome: string; qtd_linhas: number; valor: number }>;
+}
+
 interface DashboardData {
   periodo: { inicio: string; fim: string };
   resumo: ResumoData;
+  desconto?: DescontoData;
   top_produtos: ProdutoStat[];
   clientes_breakdown: ClienteStat[];
   status_breakdown: Record<string, BreakdownItem>;
@@ -521,6 +533,49 @@ export default function DashboardTab() {
               {rPrev && <p className="text-xs text-gray-300 mt-0.5">Anterior: {fmt(rPrev.cmv_total)}</p>}
             </div>
           </div>
+
+          {/* DESCONTO CONCEDIDO (dez/2026) */}
+          {data.desconto && (() => {
+            const dc = data.desconto;
+            const dPrev = dadosAnteriores?.desconto;
+            return (
+              <div className="bg-white rounded-2xl border border-gray-100 shadow-sm p-5">
+                <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+                  <div>
+                    <p className="text-xs text-gray-500 mb-1">&#127991;&#65039; Desconto concedido</p>
+                    <div className="flex items-center">
+                      <p className="text-2xl font-bold text-amber-600">{fmt(dc.total)}</p>
+                      {dPrev && <DeltaBadge atual={dc.total} anterior={dPrev.total} invertColor />}
+                    </div>
+                    <p className="text-xs text-gray-400 mt-1">{fmtPct(dc.pct_faturamento_bruto)} do faturamento sem desconto</p>
+                    {dPrev && <p className="text-xs text-gray-300 mt-0.5">Anterior: {fmt(dPrev.total)} ({fmtPct(dPrev.pct_faturamento_bruto)})</p>}
+                  </div>
+                  <div>
+                    <p className="text-xs text-gray-500 mb-1">No total do pedido</p>
+                    <p className="text-xl font-bold text-gray-800">{fmt(dc.no_pedido)}</p>
+                    <p className="text-xs text-gray-400 mt-1">{dc.qtd_pedidos_com_desconto} pedido(s) · {fmtPct(dc.pct_pedidos_com_desconto)} das vendas</p>
+                  </div>
+                  <div>
+                    <p className="text-xs text-gray-500 mb-1">Preço abaixo da tabela</p>
+                    <p className="text-xl font-bold text-gray-800">{fmt(dc.abaixo_tabela)}</p>
+                    <p className="text-xs text-gray-400 mt-1">{dc.qtd_itens_abaixo_tabela} item(ns) · comparado ao preço de tabela atual</p>
+                  </div>
+                  <div>
+                    <p className="text-xs text-gray-500 mb-1">Onde mais se dá desconto no preço</p>
+                    {dc.top_produtos.length === 0 ? (
+                      <p className="text-xs text-gray-400">Nenhum item abaixo da tabela.</p>
+                    ) : (
+                      <ul className="text-xs text-gray-600 space-y-0.5">
+                        {dc.top_produtos.map(p => (
+                          <li key={p.nome} className="flex justify-between gap-2"><span className="truncate">{p.nome}</span><span className="font-medium shrink-0">{fmt(p.valor)}</span></li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
 
           {filtroProduto && (
             <div className="grid grid-cols-1 gap-4">

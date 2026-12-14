@@ -32,9 +32,10 @@ export async function GET(request: NextRequest) {
         .from('orcamentos')
         .select(`
           id, codigo, status, status_pagamento, valor_pago, subtotal, total, valor_frete,
+          desconto_valor, desconto_percentual,
           tipo_entrega, forma_pagamento, fonte, criado_em, cliente_id,
           clientes ( id, nome, telefone, cidade ),
-          orcamento_itens ( produto_nome, quantidade, preco_unitario, subtotal, unidade, preco_custo )
+          orcamento_itens ( produto_id, produto_nome, quantidade, preco_unitario, subtotal, unidade, preco_custo )
         `)
         .gte('criado_em', inicio)
         .lte('criado_em', fim)
@@ -50,8 +51,9 @@ export async function GET(request: NextRequest) {
 
     const { data: produtosDB } = await supabaseAdmin
       .from('produtos')
-      .select('nome, preco_venda, preco_custo, categoria')
+      .select('id, nome, preco_venda, preco_custo, categoria')
 
+    const precoVendaPorId: Record<string, number> = {}
     const custoPorProduto: Record<string, number> = {}
     const precoVendaPorProduto: Record<string, number> = {}
     const categoriaPorProduto: Record<string, string> = {}
@@ -60,6 +62,41 @@ export async function GET(request: NextRequest) {
       custoPorProduto[nome] = Number(p.preco_custo) || 0
       precoVendaPorProduto[nome] = Number(p.preco_venda) || 0
       categoriaPorProduto[nome] = (p.categoria as string) || ''
+      if (p.id) precoVendaPorId[p.id as string] = Number(p.preco_venda) || 0
+    })
+
+    // Desconto concedido (dez/2026). Duas fontes:
+    // 1) Desconto no pedido: desconto_valor (R$) gravado no orcamento — exato.
+    //    Fallback pra pedidos antigos so com %: subtotal x %.
+    // 2) Preco abaixo da tabela: item de catalogo vendido abaixo do
+    //    preco_venda ATUAL. Estimativa: se o preco de tabela subiu depois da
+    //    venda, conta como desconto o que era o preco da epoca. Itens avulsos
+    //    (calculadoras, sob medida) nao tem tabela e ficam fora.
+    let descontoPedido = 0
+    let qtdPedidosComDesconto = 0
+    let descontoItens = 0
+    let qtdItensAbaixoTabela = 0
+    const descontoPorProduto: Record<string, { qtd_linhas: number; valor: number }> = {}
+    vendas.forEach((o: Record<string, unknown>) => {
+      let dp = Number(o.desconto_valor) || 0
+      if (dp <= 0 && Number(o.desconto_percentual) > 0) dp = (Number(o.subtotal) || 0) * Number(o.desconto_percentual) / 100
+      if (dp > 0.005) { descontoPedido += dp; qtdPedidosComDesconto += 1 }
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      ;((o.orcamento_itens as any[]) ?? []).forEach((item: Record<string, unknown>) => {
+        const pid = item.produto_id as string | null
+        if (!pid) return
+        const tabela = precoVendaPorId[pid] || 0
+        const unit = Number(item.preco_unitario) || 0
+        if (tabela <= 0 || unit <= 0 || unit >= tabela - 0.005) return
+        const d = (tabela - unit) * (Number(item.quantidade) || 0)
+        if (d <= 0) return
+        descontoItens += d
+        qtdItensAbaixoTabela += 1
+        const nome = (item.produto_nome as string) || 'Desconhecido'
+        if (!descontoPorProduto[nome]) descontoPorProduto[nome] = { qtd_linhas: 0, valor: 0 }
+        descontoPorProduto[nome].qtd_linhas += 1
+        descontoPorProduto[nome].valor += d
+      })
     })
 
     const totalFaturado = vendas.reduce((s: number, o: Record<string, unknown>) => s + (Number(o.total) || 0), 0)
@@ -110,6 +147,22 @@ export async function GET(request: NextRequest) {
         produtoStats[nome].margem_valor += (sub - custo)
       })
     })
+
+    const descontoTotal = descontoPedido + descontoItens
+    const brutoSemDesconto = totalFaturado + descontoTotal
+    const desconto = {
+      total: descontoTotal,
+      no_pedido: descontoPedido,
+      abaixo_tabela: descontoItens,
+      qtd_pedidos_com_desconto: qtdPedidosComDesconto,
+      qtd_itens_abaixo_tabela: qtdItensAbaixoTabela,
+      pct_faturamento_bruto: brutoSemDesconto > 0 ? (descontoTotal / brutoSemDesconto) * 100 : 0,
+      pct_pedidos_com_desconto: qtdVendas > 0 ? (qtdPedidosComDesconto / qtdVendas) * 100 : 0,
+      top_produtos: Object.entries(descontoPorProduto)
+        .map(([nome, d]) => ({ nome, ...d }))
+        .sort((a, b) => b.valor - a.valor)
+        .slice(0, 5),
+    }
 
     const lucroBruto = totalFaturado - cmvTotal
     const margemBruta = totalFaturado > 0 ? (lucroBruto / totalFaturado) * 100 : 0
@@ -270,6 +323,7 @@ export async function GET(request: NextRequest) {
         total_filtrado_produto: totalFiltrado,
         qtd_filtrado_produto: pedidosFiltrados.length,
       },
+      desconto,
       top_produtos: topProdutos,
       clientes_breakdown: clientesBreakdown,
       status_breakdown: statusBreakdown,

@@ -1,16 +1,38 @@
 import { NextResponse } from 'next/server';
 
+export const dynamic = 'force-dynamic';
+
 // ============================================================
-// TABELA DE FRETE POR DISTÂNCIA (facilmente configurável)
+// FRETE SUGERIDO = CUSTO REAL DA VIAGEM (dez/2026)
 // ============================================================
-const TABELA_FRETE = [
-  { distanciaMaxKm: 5,  preco: 0 },      // Grátis até 5km
-  { distanciaMaxKm: 10, preco: 50 },      // R$ 50 de 5-10km
-  { distanciaMaxKm: 15, preco: 80 },      // R$ 80 de 10-15km
-  { distanciaMaxKm: 20, preco: 120 },     // R$ 120 de 15-20km
-  { distanciaMaxKm: 30, preco: 180 },     // R$ 180 de 20-30km
-];
+// O deposito so cobra frete em alguns casos (o atendente decide e digita o
+// valor no orcamento). Esta rota so SUGERE um valor: o custo de uma viagem
+// dedicada, ida e volta, arredondado para cima. Premissas combinadas com o
+// Roger no calculo de frete de 02/12/2026 — edite aqui, nao na UI:
+const DIESEL_R_POR_LITRO = 7.40;      // preco do diesel em dez/2026
+const CONSUMO_KM_POR_LITRO = 4.5;     // caminhao carregado
+const MANUTENCAO_R_POR_KM = 0.90;     // pneus + manutencao
+const EQUIPE_R_POR_HORA = 46;         // motorista + ajudantes, pela folha atual (~R$460 por 10h)
+const MINUTOS_DESCARGA = 30;          // tempo parado na obra
+const ARREDONDAR_PARA = 5;            // sugestao arredondada pra cima (R$5)
+const FRETE_MINIMO_SUGERIDO = 30;     // abaixo disso nao vale cobrar
+const RAIO_GRATIS_KM = 5;             // politica atual: entrega gratis ate 5km
 const DISTANCIA_MAXIMA_KM = 30;
+
+function custoViagem(distanciaKm: number, duracaoMin: number) {
+  const kmIdaVolta = distanciaKm * 2;
+  const custoKm = kmIdaVolta * (DIESEL_R_POR_LITRO / CONSUMO_KM_POR_LITRO + MANUTENCAO_R_POR_KM);
+  const horas = (duracaoMin * 2 + MINUTOS_DESCARGA) / 60;
+  const custoEquipe = horas * EQUIPE_R_POR_HORA;
+  const custo = custoKm + custoEquipe;
+  const sugerido = Math.max(FRETE_MINIMO_SUGERIDO, Math.ceil(custo / ARREDONDAR_PARA) * ARREDONDAR_PARA);
+  return {
+    custo_estimado: Math.round(custo * 100) / 100,
+    custo_km: Math.round(custoKm * 100) / 100,
+    custo_equipe: Math.round(custoEquipe * 100) / 100,
+    frete_sugerido: sugerido,
+  };
+}
 
 // Coordenadas do Depósito Oliveira
 // Av. Inocêncio Seráfico, 4020 - Centro, Carapicuíba - SP, 06380-021
@@ -40,39 +62,31 @@ interface DistanceMatrixResponse {
   destination_addresses: string[];
 }
 
-function calcularPrecoFrete(distanciaKm: number): number | null {
-  if (distanciaKm > DISTANCIA_MAXIMA_KM) return null;
-  for (const faixa of TABELA_FRETE) {
-    if (distanciaKm <= faixa.distanciaMaxKm) return faixa.preco;
-  }
-  return null;
-}
-
 export async function POST(request: Request) {
   try {
     const body = await request.json();
-    const { cep } = body;
+    const { cep, endereco } = body as { cep?: string; endereco?: string };
 
-    if (!cep) {
-      return NextResponse.json({ error: 'CEP é obrigatório' }, { status: 400 });
+    // Aceita o endereco em texto (o que o orcamento ja tem selecionado) ou
+    // so o CEP (resolvido via ViaCEP).
+    let enderecoCompleto = typeof endereco === 'string' ? endereco.trim() : '';
+    if (!enderecoCompleto) {
+      if (!cep) {
+        return NextResponse.json({ error: 'Informe o endereço ou o CEP' }, { status: 400 });
+      }
+      const cepLimpo = String(cep).replace(/\D/g, '');
+      if (cepLimpo.length !== 8) {
+        return NextResponse.json({ error: 'CEP inválido' }, { status: 400 });
+      }
+      const viaCepRes = await fetch(`https://viacep.com.br/ws/${cepLimpo}/json/`, {
+        cache: 'no-store',
+      });
+      const viaCepData: ViaCEPResponse = await viaCepRes.json();
+      if (viaCepData.erro) {
+        return NextResponse.json({ error: 'CEP não encontrado' }, { status: 404 });
+      }
+      enderecoCompleto = `${viaCepData.logradouro}, ${viaCepData.bairro}, ${viaCepData.localidade} - ${viaCepData.uf}, ${cepLimpo}`;
     }
-
-    const cepLimpo = cep.replace(/\D/g, '');
-    if (cepLimpo.length !== 8) {
-      return NextResponse.json({ error: 'CEP inválido' }, { status: 400 });
-    }
-
-    // 1. Buscar endereço via ViaCEP
-    const viaCepRes = await fetch(`https://viacep.com.br/ws/${cepLimpo}/json/`, {
-      cache: 'no-store',
-    });
-    const viaCepData: ViaCEPResponse = await viaCepRes.json();
-
-    if (viaCepData.erro) {
-      return NextResponse.json({ error: 'CEP não encontrado' }, { status: 404 });
-    }
-
-    const enderecoCompleto = `${viaCepData.logradouro}, ${viaCepData.bairro}, ${viaCepData.localidade} - ${viaCepData.uf}, ${cepLimpo}`;
 
     // 2. Chamar Google Maps Distance Matrix API
     const GOOGLE_MAPS_API_KEY = process.env.GOOGLE_MAPS_API_KEY;
@@ -97,27 +111,22 @@ export async function POST(request: Request) {
 
     const distanciaKm = Math.round((element.distance.value / 1000) * 10) / 10; // ex: 12.3
     const duracaoMin = Math.round(element.duration.value / 60); // ex: 25
-    const frete = calcularPrecoFrete(distanciaKm);
-    const dentroArea = frete !== null;
-
-    if (!dentroArea) {
-      return NextResponse.json({
-        frete: null,
-        distancia_km: distanciaKm,
-        duracao_min: duracaoMin,
-        endereco_completo: enderecoCompleto,
-        dentro_area: false,
-        mensagem: `Endereço fora da área de entrega (máximo ${DISTANCIA_MAXIMA_KM}km). Distância: ${distanciaKm}km`,
-      });
-    }
+    const dentroArea = distanciaKm <= DISTANCIA_MAXIMA_KM;
+    const c = custoViagem(distanciaKm, duracaoMin);
+    const dentroRaioGratis = distanciaKm <= RAIO_GRATIS_KM;
 
     return NextResponse.json({
-      frete,
+      ...c,
       distancia_km: distanciaKm,
       duracao_min: duracaoMin,
       endereco_completo: enderecoCompleto,
-      dentro_area: true,
-      mensagem: frete === 0 ? 'Frete grátis!' : `Frete: R$ ${frete.toFixed(2)}`,
+      dentro_area: dentroArea,
+      dentro_raio_gratis: dentroRaioGratis,
+      mensagem: !dentroArea
+        ? `Fora da área de entrega (máximo ${DISTANCIA_MAXIMA_KM}km). Distância: ${distanciaKm}km`
+        : dentroRaioGratis
+          ? `Dentro do raio de ${RAIO_GRATIS_KM}km (entrega grátis pela política atual)`
+          : `Frete sugerido: R$ ${c.frete_sugerido.toFixed(2)}`,
     });
   } catch (error) {
     console.error('Erro ao calcular frete:', error);
