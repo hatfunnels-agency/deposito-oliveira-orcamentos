@@ -5,6 +5,10 @@ import {
   ESPACAMENTO_M, ESPACAMENTO_ACRESCIMO, precoBaseTier, precoFerragemPorMetro,
   descontoVolume, proximoDegrau,
 } from '@/lib/ferragem-preco';
+import {
+  SAPATA_PADRAO, SAPATA_TAMANHOS, CUSTO_FERRO_10MM_POR_METRO, TABELA_SAPATA_FALLBACK,
+  metrosSapata, precoSapata,
+} from '@/lib/sapata';
 
 export interface DetalheFerro {
   tipo_ferro: string;
@@ -17,6 +21,7 @@ interface ItemAvulso {
   preco: number;
   preco_custo: number;
   especificacoes?: string;
+  unidade?: string;
   detalhamento_ferro?: DetalheFerro[];
 }
 
@@ -26,6 +31,8 @@ interface Props {
   // Metros de ferragem que ja estao no pedido em construcao. O degrau por
   // volume olha o pedido inteiro (ja adicionado + esta linha).
   metrosJaNoPedido?: number;
+  // [lado em cm, preco] das sapatas padrao do catalogo (3 ferros, 30cm).
+  tabelaSapata?: Array<[number, number]>;
 }
 
 // Tabela de preco, espacamento e degrau por volume: src/lib/ferragem-preco.ts
@@ -61,7 +68,7 @@ const TIPO_LABELS: Record<TipoElemento, string> = {
   outro: 'Outro',
 };
 
-export default function CalculadoraFerroModal({ onAdicionarItens, onClose, metrosJaNoPedido = 0 }: Props) {
+export default function CalculadoraFerroModal({ onAdicionarItens, onClose, metrosJaNoPedido = 0, tabelaSapata = TABELA_SAPATA_FALLBACK }: Props) {
   const [medida, setMedida] = useState<Medida>('9x15');
   const [barras, setBarras] = useState<Barras>(4);
   const [tipo, setTipo] = useState<TipoElemento>('coluna');
@@ -70,6 +77,18 @@ export default function CalculadoraFerroModal({ onAdicionarItens, onClose, metro
   const [metrosPorPeca, setMetrosPorPeca] = useState<number>(0);
   const [espacamento, setEspacamento] = useState<Espacamento>('25');
   const [obs, setObs] = useState('');
+  // Sapata: tamanho (largura x comprimento), altura e ferros por lado.
+  const [sapLargura, setSapLargura] = useState<number>(40);
+  const [sapComprimento, setSapComprimento] = useState<number>(40);
+  const [sapAltura, setSapAltura] = useState<number>(SAPATA_PADRAO.altura_cm);
+  const [sapFerros, setSapFerros] = useState<number>(SAPATA_PADRAO.ferros_por_lado);
+  const ehSapata = tipo === 'sapata';
+  const sapValida = sapLargura > 0 && sapComprimento > 0 && sapAltura >= 0 && sapFerros > 0 && quantidade > 0;
+  const sapMetrosUn = sapValida ? metrosSapata(sapLargura, sapComprimento, sapAltura, sapFerros) : 0;
+  const sapPrecoUn = sapValida ? precoSapata(sapLargura, sapComprimento, sapAltura, sapFerros, tabelaSapata) : 0;
+  const sapCustoUn = Math.round(sapMetrosUn * CUSTO_FERRO_10MM_POR_METRO * 100) / 100;
+  const sapMargem = sapPrecoUn > 0 ? ((sapPrecoUn - sapCustoUn) / sapPrecoUn) * 100 : 0;
+  const sapEhPadrao = sapAltura === SAPATA_PADRAO.altura_cm && sapFerros === SAPATA_PADRAO.ferros_por_lado;
 
   const espacamentoM = ESPACAMENTO_M[espacamento];
   const metrosTotal = quantidade * metrosPorPeca;
@@ -83,7 +102,31 @@ export default function CalculadoraFerroModal({ onAdicionarItens, onClose, metro
   const totalCusto = metrosTotal * custoPorMetro;
   const margemPct = precoPorMetro > 0 ? ((precoPorMetro - custoPorMetro) / precoPorMetro) * 100 : 0;
 
+  const handleAdicionarSapata = () => {
+    if (!sapValida) return;
+    const obsLimpa = obs.trim();
+    const fmt = (n: number) => String(n).replace('.', ',');
+    // Sem a palavra "barras" nem "Estribo" no nome: o parser das pecas
+    // (parseNomeFerragem) usaria isso pra reprecificar por metro.
+    const nome = 'Sapata ' + fmt(sapLargura) + 'x' + fmt(sapComprimento) + ' h' + fmt(sapAltura) + 'cm'
+      + ' • ' + sapFerros + ' ferros 10mm por lado (' + fmt(sapMetrosUn) + 'm de ferro/un)'
+      + (obsLimpa ? ' • Obs: ' + obsLimpa : '');
+    onAdicionarItens([{
+      nome,
+      quantidade,
+      preco: sapPrecoUn,
+      preco_custo: sapCustoUn,
+      especificacoes: obsLimpa || undefined,
+      unidade: 'un',
+      detalhamento_ferro: [
+        { tipo_ferro: 'ferro_10mm', metros: Math.round(sapMetrosUn * quantidade * 100) / 100 },
+      ],
+    }]);
+    onClose();
+  };
+
   const handleAdicionar = () => {
+    if (ehSapata) { handleAdicionarSapata(); return; }
     if (metrosTotal <= 0) return;
     const nomeMedida = medida === '9x15' ? '9×15' : medida === '9x20' ? '9×20' : (medidaEspecial || 'Especial');
     const tipoPlural = quantidade > 1 ? TIPO_LABELS[tipo] + 's' : TIPO_LABELS[tipo];
@@ -143,6 +186,51 @@ export default function CalculadoraFerroModal({ onAdicionarItens, onClose, metro
               </div>
             </div>
 
+            {ehSapata ? (
+              <>
+                <div>
+                  <label className="block text-sm font-semibold text-gray-700 mb-2">Tamanho da sapata (cm)</label>
+                  <div className="grid grid-cols-4 gap-2">
+                    {SAPATA_TAMANHOS.map(l => (
+                      <button key={l} onClick={() => { setSapLargura(l); setSapComprimento(l); }}
+                        className={"p-2 rounded-lg border-2 text-sm font-bold transition-colors " +
+                          (sapLargura === l && sapComprimento === l ? 'border-[#F7941D] bg-orange-50 text-[#F7941D]' : 'border-gray-200 text-gray-600 hover:border-gray-300')}>
+                        {l}×{l}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 mt-2">
+                    <div>
+                      <label className="block text-xs text-gray-500 mb-1">Largura (cm)</label>
+                      <input type="number" min="10" step="5" value={sapLargura || ''} onChange={e => setSapLargura(parseFloat(e.target.value) || 0)} className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#F7941D]" />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-gray-500 mb-1">Comprimento (cm)</label>
+                      <input type="number" min="10" step="5" value={sapComprimento || ''} onChange={e => setSapComprimento(parseFloat(e.target.value) || 0)} className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#F7941D]" />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-sm font-semibold text-gray-700 mb-2">Altura (cm)</label>
+                    <input type="number" min="0" step="5" value={sapAltura || ''} onChange={e => setSapAltura(parseFloat(e.target.value) || 0)} placeholder="30" className="w-full border border-gray-300 rounded-lg px-3 py-2 text-lg font-medium focus:outline-none focus:ring-2 focus:ring-[#F7941D]" />
+                    <p className="text-[11px] text-gray-400 mt-1">Dobra de cada ponta do ferro</p>
+                  </div>
+                  <div>
+                    <label className="block text-sm font-semibold text-gray-700 mb-2">Ferros por lado</label>
+                    <input type="number" min="2" step="1" value={sapFerros || ''} onChange={e => setSapFerros(parseInt(e.target.value) || 0)} placeholder="3" className="w-full border border-gray-300 rounded-lg px-3 py-2 text-lg font-medium focus:outline-none focus:ring-2 focus:ring-[#F7941D]" />
+                    <p className="text-[11px] text-gray-400 mt-1">10mm, nas duas direções</p>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-semibold text-gray-700 mb-2">Qtd de sapatas</label>
+                  <input type="number" min="1" step="1" value={quantidade || ''} onChange={e => setQuantidade(parseInt(e.target.value) || 1)} placeholder="Ex: 6" className="w-full border border-gray-300 rounded-lg px-3 py-2 text-lg font-medium focus:outline-none focus:ring-2 focus:ring-[#F7941D]" />
+                </div>
+              </>
+            ) : (
+              <>
             <div>
               <label className="block text-sm font-semibold text-gray-700 mb-2">Medida do estribo</label>
               <div className="grid grid-cols-3 gap-2">
@@ -213,11 +301,41 @@ export default function CalculadoraFerroModal({ onAdicionarItens, onClose, metro
               </div>
             </div>
 
+              </>
+            )}
+
             <div>
               <label className="block text-sm font-semibold text-gray-700 mb-2">Observação <span className="font-normal text-gray-400">(opcional)</span></label>
               <input type="text" value={obs} onChange={e => setObs(e.target.value)} placeholder="Ex: Cortar em barras de 3m" className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#F7941D]" />
             </div>
 
+            {ehSapata ? (
+            <div className="bg-orange-50 border border-orange-200 rounded-lg p-4">
+              <div className="flex justify-between items-center text-sm text-gray-600 mb-1">
+                <span>Ferro 10mm por sapata</span>
+                <span className="font-semibold">{sapMetrosUn.toLocaleString('pt-BR')} m</span>
+              </div>
+              <div className="flex justify-between items-center text-sm text-gray-600 mb-1">
+                <span>Preço por sapata</span>
+                <span className="font-semibold">R$ {sapPrecoUn.toFixed(2).replace('.', ',')}</span>
+              </div>
+              <div className="flex justify-between items-center text-sm text-gray-500 mb-1">
+                <span>Custo por sapata (CMV)</span>
+                <span className="font-semibold">R$ {sapCustoUn.toFixed(2).replace('.', ',')} <span className="text-xs text-green-600">({sapMargem.toFixed(1)}% margem)</span></span>
+              </div>
+              {!sapEhPadrao && (
+                <div className="text-xs text-gray-500 mb-1">Preço ajustado pelo ferro a mais/menos em relação à sapata padrão ({SAPATA_PADRAO.ferros_por_lado} ferros, {SAPATA_PADRAO.altura_cm}cm).</div>
+              )}
+              <div className="flex justify-between items-center font-bold text-[#F7941D] text-lg border-t border-orange-200 pt-2 mt-1">
+                <span>Total ({quantidade} un)</span>
+                <span>R$ {(sapPrecoUn * quantidade).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</span>
+              </div>
+              <div className="flex justify-between items-center text-xs text-gray-400 mt-1">
+                <span>Ferro 10mm total</span>
+                <span>{(Math.round(sapMetrosUn * quantidade * 100) / 100).toLocaleString('pt-BR')} m</span>
+              </div>
+            </div>
+            ) : (
             <div className="bg-orange-50 border border-orange-200 rounded-lg p-4">
               <div className="flex justify-between items-center text-sm text-gray-600 mb-1">
                 <span>Preço por metro</span>
@@ -260,6 +378,7 @@ export default function CalculadoraFerroModal({ onAdicionarItens, onClose, metro
                 </div>
               )}
             </div>
+            )}
           </div>
         </div>
 
@@ -267,7 +386,7 @@ export default function CalculadoraFerroModal({ onAdicionarItens, onClose, metro
             <button onClick={onClose} className="flex-1 px-4 py-2 border border-gray-300 rounded-lg text-gray-700 hover:bg-gray-50 font-medium">
               Cancelar
             </button>
-            <button onClick={handleAdicionar} disabled={metrosTotal <= 0} className="flex-1 px-4 py-2 bg-[#F7941D] text-white rounded-lg hover:bg-[#E8850A] disabled:opacity-50 font-bold">
+            <button onClick={handleAdicionar} disabled={ehSapata ? !sapValida : metrosTotal <= 0} className="flex-1 px-4 py-2 bg-[#F7941D] text-white rounded-lg hover:bg-[#E8850A] disabled:opacity-50 font-bold">
               Adicionar ao Orçamento
             </button>
           </div>
