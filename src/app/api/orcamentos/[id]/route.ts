@@ -5,7 +5,7 @@ import { aplicarBaixaItem, ehCommitted, reverterBaixaItem } from '@/lib/estoque-
 import { aplicarBaixaFerro, reverterBaixaFerro } from '@/lib/baixa-ferro';
 import { criarEnderecoCliente, CAMPOS_ENDERECO } from '@/lib/enderecos';
 import { clienteIdPorTelefoneExtra } from '@/lib/telefones';
-import { ehSemTelefone } from '@/lib/consumidor-balcao';
+import { ehSemTelefone, TELEFONE_CONSUMIDOR_BALCAO } from '@/lib/consumidor-balcao';
 
 export async function GET(
     request: NextRequest,
@@ -100,6 +100,26 @@ export async function PATCH(
                       previousStatusResolvido = (orcAtual?.status as string | undefined) ?? undefined;
               }
               ferroBaixadoAtual = Boolean(orcAtual?.ferro_baixado);
+      }
+
+      // Consumidor balcao (cadastro unico) nao fica com venda pendente: pendente
+      // = alguem vai voltar pra buscar ou pagar, e esse alguem precisa de
+      // cadastro proprio (18/12/2026: compra fiado da Casa Amaral caiu aqui).
+      // Se o body ja troca pra um telefone de verdade, o pedido sai do balcao.
+      if (status && ['entrega_pendente', 'retirada_pendente', 'entrega_parcial', 'em_rota'].includes(String(status))
+          && (!cliente_telefone || ehSemTelefone(cliente_telefone))) {
+              const { data: orcCli } = await supabaseAdmin
+                .from('orcamentos')
+                .select('clientes(telefone)')
+                .eq('id', params.id)
+                .single();
+              const telAtual = (orcCli as { clientes?: { telefone?: string } | null } | null)?.clientes?.telefone;
+              if (telAtual === TELEFONE_CONSUMIDOR_BALCAO) {
+                      return NextResponse.json(
+                        { error: 'Este pedido está no "Consumidor balcão", que só aceita venda paga e levada na hora. Para retirar ou pagar depois, edite o pedido e coloque o cliente com telefone.' },
+                        { status: 400 },
+                      );
+              }
       }
 
       // Resolve endereco_id final quando o caller pede pra trocar.
