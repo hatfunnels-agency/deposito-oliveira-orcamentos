@@ -4162,12 +4162,23 @@ export default function OrcamentoApp() {  // Auth state
                         <div className="shrink-0 flex flex-col gap-1.5">
                           <button onClick={trocarClienteForm}
                             className="bg-white border border-gray-300 text-gray-700 text-sm font-medium rounded-lg px-3 py-1.5 hover:bg-gray-50 transition">Trocar cliente</button>
-                          {clienteEncontrado?.id && (
+                          {clienteEncontrado?.id && !ehConsumidorBalcao && (
                             <button onClick={() => setEditandoCliente('form')}
                               className="bg-white border border-gray-300 text-gray-700 text-sm font-medium rounded-lg px-3 py-1.5 hover:bg-gray-50 transition">✏️ Editar</button>
                           )}
                         </div>
                       </div>
+                      {/* Consumidor balcao e um cadastro so: o nome de quem compra vai
+                          so neste pedido (observacao), nunca no cadastro (18/12/2026). */}
+                      {ehConsumidorBalcao && (
+                        <div className="mt-3">
+                          <label className="block text-xs font-medium text-gray-600 mb-1">Nome de quem está comprando (opcional, fica só neste pedido)</label>
+                          <input type="text" placeholder="Ex.: Rene" value={nomeCliente === 'Consumidor balcão' ? '' : nomeCliente}
+                            onChange={e => setNomeCliente(e.target.value || 'Consumidor balcão')}
+                            className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#F7941D]" />
+                          <p className="text-[11px] text-amber-700 mt-1">Só para quem paga e leva na hora. Depósito, fiado ou retirada depois: cadastre o cliente com telefone.</p>
+                        </div>
+                      )}
                       {/* Endereco no proprio cartao: la embaixo, so depois de marcar
                           "Entrega", ninguem achava como trocar (13/10). Sem endereco
                           cadastrado, o cadastro continua em Forma de Entrega. */}
@@ -6143,7 +6154,7 @@ export default function OrcamentoApp() {  // Auth state
                       className="mt-2 text-xs font-semibold text-[#F7941D] hover:underline"
                     >👤 Ver perfil do cliente</button>
                   )}
-                  {orcamentoDetalhe.clientes?.id && (
+                  {orcamentoDetalhe.clientes?.id && orcamentoDetalhe.clientes?.telefone !== 'pdv-consumidor-balcao' && (
                     <button onClick={() => setEditandoCliente('detalhe')}
                       className="mt-2 ml-3 text-xs font-semibold text-[#F7941D] hover:underline">✏️ Editar nome/endereço</button>
                   )}

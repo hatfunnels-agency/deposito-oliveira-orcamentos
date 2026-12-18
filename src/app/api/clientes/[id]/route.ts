@@ -3,6 +3,7 @@ import { supabaseAdmin } from '@/lib/supabase';
 import type { CompraResumo } from '@/lib/types';
 import { filtrarTagsObraAtiva } from '@/lib/tags';
 import { filtroTelefoneCliente, limparTelefonesExtras } from '@/lib/telefones';
+import { TELEFONE_CONSUMIDOR_BALCAO } from '@/lib/consumidor-balcao';
 
 export const dynamic = 'force-dynamic';
 
@@ -137,6 +138,19 @@ export async function PATCH(
   try {
     const params = await ctx.params;
     const body = (await request.json()) as PatchClienteBody;
+
+    // Cadastro unico "Consumidor balcao" nao se edita: ele e de todas as
+    // vendas sem telefone, entao trocar o nome trocava o cliente de todos os
+    // pedidos de balcao (18/12/2026, virou "CASA AMARAL").
+    {
+      const { data: alvo } = await supabaseAdmin.from('clientes').select('telefone').eq('id', params.id).single();
+      if (alvo?.telefone === TELEFONE_CONSUMIDOR_BALCAO) {
+        return NextResponse.json(
+          { error: 'O "Consumidor balcão" é um cadastro único e não pode ser editado. Para um cliente com nome e telefone, cadastre um cliente novo.' },
+          { status: 409 },
+        );
+      }
+    }
 
     // ---- Validacoes (ANTES de qualquer chamada ao Supabase) ----
 
