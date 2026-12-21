@@ -200,3 +200,12 @@ Descoberto em out/2026: a Stone divide cada venda no **cartão** em 85% para a c
 - O cashback da carteira conta como **reembolso recebido** na Maquininha e no Fechamento.
 - A conferência do cartão Stone compara a liquidação só com os 85% (`configuracoes.financeiro_split_carteira_pct`).
 - No bloco "Caixa do mês", as entradas vêm do extrato; os 15% da Vloz nunca entram no banco.
+
+## 13. Assistente financeiro (tarefa agendada no Claude)
+
+Desde dez/2026 uma tarefa agendada no Claude ("Financeiro do Depósito") lê o banco pelo conector do Supabase toda manhã e manda ao dono o resumo do dia: saldo, contas a pagar, linhas sem categoria, alertas (teto de manutenção da frota, extrato parado) e até 5 perguntas sobre saídas que a regra e a IA não resolveram.
+
+- A tarefa não alcança as rotas do app. Por isso a gravação da resposta mora no banco: `assistente_categorizar(lancamento_id, categoria_id, aprender)` (migration `20261221_assistente_categorizar.sql`). Ela faz o mesmo que a correção manual da tela — categoria com origem `manual`, confiança 1, revisado, regra aprendida (documento com 11+ dígitos, senão contraparte normalizada com 5+ letras) — e grava `financeiro_eventos` com ação `categorizar` e `depois.origem = 'assistente'`.
+- `financeiro_normalizar(texto)` espelha `normalizar()` de `src/lib/categorizacao.ts`. Mudou uma, mude a outra: regra gravada com normalização diferente não casa.
+- A execução da manhã só lê. A função só é chamada depois que o dono responde na conversa da tarefa.
+- A função é `SECURITY INVOKER` e o `EXECUTE` é revogado de `anon` e `authenticated`: pelo PostgREST ninguém grava por ela.
