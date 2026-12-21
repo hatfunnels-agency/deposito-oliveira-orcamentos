@@ -3,7 +3,7 @@
 
 import { supabaseAdmin } from '@/lib/supabase';
 import { lerTudo } from '@/lib/ler-tudo';
-import type { OperacaoDia } from './tipos';
+import type { FunilWhatsApp, OperacaoDia } from './tipos';
 import { arred2, dataBRT, limitesPeriodoUtc, somarDias } from './datas';
 import { STATUS_NAO_VENDA } from './cmv';
 
@@ -24,15 +24,16 @@ export async function operacaoDia(hoje: string): Promise<OperacaoDia> {
   const { inicioUtc, fimUtc } = limitesPeriodoUtc(inicioSemana, hoje);
   const cabecalho = { count: 'exact' as const, head: true };
 
-  const [pedidos, contatosIa, fila, entregas, parciais, aguardandoTotal, semData, produtos] = await Promise.all([
+  const [pedidos, mensagens, entregas, parciais, semData, produtos] = await Promise.all([
     lerTudo<Row>(() => supabaseAdmin.from('orcamentos')
-      .select('id, total, status, criado_em').neq('status', 'cancelado')
+      .select('id, total, status, criado_em, clientes ( telefone )').neq('status', 'cancelado')
       .gte('criado_em', inicioUtc).lt('criado_em', fimUtc)),
-    lerTudo<Row>(() => supabaseAdmin.from('cliente_contatos')
-      .select('cliente_id, data').like('chave', 'ia:%')
-      .gte('data', inicioUtc).lt('data', fimUtc)),
-    lerTudo<Row>(() => supabaseAdmin.from('atendimento_fila')
-      .select('cliente_id, telefone, status, criado_em')
+    // Toda mensagem de ENTRADA no WhatsApp gera uma linha aqui (o webhook
+    // registra mesmo quando o robo nao responde). As puladas por nao serem
+    // entrada ou nao serem WhatsApp ficam de fora.
+    lerTudo<Row>(() => supabaseAdmin.from('automacao_envios')
+      .select('telefone, criado_em').eq('momento', 'resposta').not('telefone', 'is', null)
+      .not('motivo', 'like', 'direcao %').not('motivo', 'like', 'tipo %')
       .gte('criado_em', inicioUtc).lt('criado_em', fimUtc)),
     lerTudo<Row>(() => supabaseAdmin.from('orcamentos')
       .select('id, status, data_entrega').eq('tipo_entrega', 'entrega')
@@ -41,7 +42,6 @@ export async function operacaoDia(hoje: string): Promise<OperacaoDia> {
     lerTudo<Row>(() => supabaseAdmin.from('entregas_parciais')
       .select('id, entregue_em').eq('status', 'entregue')
       .gte('entregue_em', inicioUtc).lt('entregue_em', fimUtc)),
-    contar(supabaseAdmin.from('atendimento_fila').select('id', cabecalho).eq('status', 'aberto')),
     contar(supabaseAdmin.from('orcamentos').select('id', cabecalho).eq('tipo_entrega', 'entrega')
       .in('status', STATUS_ENTREGA_ABERTA).is('data_entrega', null)),
     lerTudo<Row>(() => supabaseAdmin.from('produtos')
@@ -57,17 +57,36 @@ export async function operacaoDia(hoje: string): Promise<OperacaoDia> {
   const vOntem = vendas.filter(p => doDia(p, ontem));
   const abertos = pedidos.filter(p => p.status === 'orcamento');
 
-  // ----- WhatsApp: cliente distinto por dia (IA respondeu ou foi pra fila) -----
-  const porDia = new Map<string, Set<string>>();
-  const marcar = (d: string, quem: string | null) => {
-    if (!quem) return;
-    if (!porDia.has(d)) porDia.set(d, new Set());
-    porDia.get(d)!.add(quem);
+  // ----- WhatsApp: telefone distinto por dia e o funil contato -> orcamento -> compra -----
+  // Chave = 8 ultimos digitos: o mesmo numero chega com e sem 55 e nono digito.
+  const chaveTel = (t: unknown): string | null => {
+    const d = String(t ?? '').replace(/\D/g, '');
+    return d.length >= 8 ? d.slice(-8) : null;
   };
-  for (const c of contatosIa) marcar(dataBRT(String(c.data)), c.cliente_id ? `c:${c.cliente_id}` : null);
-  for (const f of fila) marcar(dataBRT(String(f.criado_em)), f.cliente_id ? `c:${f.cliente_id}` : f.telefone ? `t:${f.telefone}` : null);
-  let semana = 0;
-  for (const s of porDia.values()) semana += s.size;
+  const telDoPedido = (p: Row): string | null => {
+    const c = Array.isArray(p.clientes) ? p.clientes[0] : p.clientes;
+    return chaveTel(c?.telefone);
+  };
+  const contatosDe = (filtro: (d: string) => boolean): Set<string> => {
+    const s = new Set<string>();
+    for (const m of mensagens) {
+      const k = chaveTel(m.telefone);
+      if (k && filtro(dataBRT(String(m.criado_em)))) s.add(k);
+    }
+    return s;
+  };
+  const funil = (filtro: (d: string) => boolean): FunilWhatsApp => {
+    const contatos = contatosDe(filtro);
+    const orcaram = new Set<string>();
+    const compraram = new Set<string>();
+    for (const p of pedidos) {
+      const k = telDoPedido(p);
+      if (!k || !contatos.has(k) || !filtro(dataBRT(String(p.criado_em)))) continue;
+      orcaram.add(k);                       // todo pedido nasce como orcamento
+      if (ehVenda(p)) compraram.add(k);
+    }
+    return { contatos: contatos.size, orcaram: orcaram.size, compraram: compraram.size };
+  };
 
   // ----- entregas -----
   const abertas = entregas.filter(e => e.status !== 'completo');
@@ -86,11 +105,9 @@ export async function operacaoDia(hoje: string): Promise<OperacaoDia> {
       valor_abertos_7d: soma(abertos),
     },
     whatsapp: {
-      hoje: porDia.get(hoje)?.size ?? 0,
-      ontem: porDia.get(ontem)?.size ?? 0,
-      semana,
-      aguardando_7d: fila.filter(f => f.status === 'aberto').length,
-      aguardando_total: aguardandoTotal,
+      hoje: funil(d => d === hoje),
+      ontem: contatosDe(d => d === ontem).size,
+      semana: funil(() => true),
     },
     entregas: {
       feitas_hoje: feitas.filter(e => e.data_entrega === hoje).length + parciaisDoDia(hoje),

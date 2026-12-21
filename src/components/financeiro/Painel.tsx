@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { RefreshCw, TriangleAlert, Info } from 'lucide-react';
-import type { Alerta, OperacaoDia, Panorama as PanoramaDados, SaldoConta } from '@/lib/financeiro/tipos';
+import type { Alerta, FunilWhatsApp, OperacaoDia, Panorama as PanoramaDados, SaldoConta } from '@/lib/financeiro/tipos';
 import { apiFinanceiro } from '@/lib/financeiro/cliente-api';
 import { brl, dataBR, dataCurta, hojeBRT, pct, rotuloMes } from '@/lib/financeiro/formato';
 import { FluxoCaixa30d } from './Graficos';
@@ -145,21 +145,36 @@ function Operacao({ op }: { op: OperacaoDia }) {
       <div className="grid grid-cols-2 lg:grid-cols-3 gap-3">
         <Estatistica rotulo="Vendas hoje" valor={brl(vendas.hoje)}
           detalhe={<>{vendas.pedidos_hoje} pedido(s){ticket !== null && ` · ticket ${brl(ticket)}`} · ontem {brl(vendas.ontem)} · <LinkSecao secao="vendas">ver vendas</LinkSecao></>} />
-        <Estatistica rotulo="Contatos no WhatsApp" valor={whatsapp.hoje}
-          detalhe={`clientes que chamaram hoje · ontem ${whatsapp.ontem} · ${whatsapp.semana} em 7 dias`} />
+        <Estatistica rotulo="Contatos no WhatsApp" valor={whatsapp.hoje.contatos}
+          detalhe={`pessoas que mandaram mensagem hoje · ontem ${whatsapp.ontem} · ${whatsapp.semana.contatos} em 7 dias`} />
         <Estatistica rotulo="Entregas feitas hoje" valor={entregas.feitas_hoje}
           tom={entregas.atrasadas > 0 ? 'vermelho' : 'neutro'}
           detalhe={`${entregas.para_hoje} ainda para hoje · ${entregas.atrasadas} atrasada(s) · ${entregas.amanha} para amanhã · ${entregas.feitas_semana} em 7 dias`} />
         <Estatistica rotulo="Orçamentos em aberto (7 dias)" valor={orcamentos.abertos_7d}
           detalhe={`${brl(orcamentos.valor_abertos_7d)} esperando resposta · ${orcamentos.criados_hoje} de hoje`} />
-        <Estatistica rotulo="Atendimentos aguardando" valor={whatsapp.aguardando_7d}
-          tom={whatsapp.aguardando_7d > 0 ? 'amarelo' : 'verde'}
-          detalhe={`repassados pelo robô nos últimos 7 dias e não resolvidos · ${whatsapp.aguardando_total} no total`} />
         <Estatistica rotulo="Estoque zerado" valor={`${estoque.zerados} de ${estoque.estocaveis}`}
           tom={estoque.zerados > 0 ? 'amarelo' : 'verde'}
           detalhe={<>produtos de estoque com saldo zero no sistema · <LinkSecao secao="estoque">ver estoque</LinkSecao>{entregas.sem_data > 0 && ` · ${entregas.sem_data} entrega(s) sem data`}</>} />
       </div>
+      <Cartao className="mt-3" titulo="Funil do WhatsApp" descricao="De quem mandou mensagem, quantos fizeram orçamento e quantos compraram no mesmo período (pelo telefone do cadastro).">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <Funil titulo="Hoje" f={whatsapp.hoje} />
+          <Funil titulo="Últimos 7 dias" f={whatsapp.semana} />
+        </div>
+      </Cartao>
     </section>
+  );
+}
+
+function Funil({ titulo, f }: { titulo: string; f: FunilWhatsApp }) {
+  const de = (n: number) => f.contatos > 0 ? ` (${pct((n / f.contatos) * 100, 0)})` : '';
+  return (
+    <div>
+      <p className="text-xs font-medium text-gray-500 mb-1">{titulo}</p>
+      <LinhaValor rotulo="Entraram em contato" valor={f.contatos} />
+      <LinhaValor rotulo="Fizeram orçamento" valor={`${f.orcaram}${de(f.orcaram)}`} />
+      <LinhaValor rotulo="Compraram" valor={`${f.compraram}${de(f.compraram)}`} tom={f.compraram > 0 ? 'verde' : undefined} />
+    </div>
   );
 }
 
