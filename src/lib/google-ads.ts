@@ -25,7 +25,8 @@ export function googleAdsConfigurado(): boolean {
   return Boolean(CLIENT_ID && CLIENT_SECRET && REFRESH_TOKEN && LOGIN_CUSTOMER_ID && CUSTOMER_ID);
 }
 
-async function getAccessToken(): Promise<string> {
+// Exportada para o relatorio (src/lib/google-ads-relatorio.ts).
+export async function getAccessToken(): Promise<string> {
   const resp = await fetch(GOOGLE_OAUTH_TOKEN_URL, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
