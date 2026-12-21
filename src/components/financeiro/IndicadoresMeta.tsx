@@ -7,7 +7,7 @@ import { apiFinanceiro } from '@/lib/financeiro/cliente-api';
 import { brl, pct, rotuloMes } from '@/lib/financeiro/formato';
 import { Aviso, BotaoPrimario, BotaoSecundario, Campo, CampoMoeda, CampoNumero, Cartao, LinhaValor, Modal, Selo } from './Comuns';
 
-// Meta e minimo do mes no Panorama. Meta e o que o Roger quer; minimo e o
+// Meta e minimo do mes no Painel. Meta e o que o Roger quer; minimo e o
 // faturamento que paga os custos do mes (ponto de equilibrio). A barra mostra
 // onde o mes esta, a projecao no ritmo atual e as duas marcas.
 
@@ -36,6 +36,20 @@ export default function IndicadoresMeta({ ind, onSalvo }: { ind: IndicadoresMes;
   return (
     <Cartao titulo={`Meta do mês · ${rotuloMes(ind.mes)}`} selo={<Selo tom={st.tom}>{st.texto}</Selo>}
       acao={<BotaoSecundario onClick={() => setEditando(true)}><Target className="w-4 h-4" /> {metas.faturamento_mes ? 'Editar metas' : 'Definir meta'}</BotaoSecundario>}>
+      {/* quanto da meta ja foi faturado, contra o esperado para o dia do mes */}
+      {meta.valor !== null && meta.pct !== null && (
+        <div className="flex items-end gap-3 flex-wrap mb-2">
+          <p className={`text-4xl font-bold tabular-nums leading-none ${ind.status === 'acima_meta' ? 'text-emerald-700' : ind.status === 'abaixo_minimo' ? 'text-red-700' : 'text-gray-900'}`}>{pct(meta.pct, 0)}</p>
+          <p className="text-sm text-gray-600 leading-tight">
+            da meta de {brl(meta.valor)}
+            <br />
+            <span className="text-xs text-gray-500">
+              esperado até hoje: {pct(ind.dias_uteis_total > 0 ? (ind.dias_uteis_passados / ind.dias_uteis_total) * 100 : 0, 0)}
+              {meta.projecao_pct !== null && ` · no ritmo atual fecha em ${pct(meta.projecao_pct, 0)}`}
+            </span>
+          </p>
+        </div>
+      )}
       {/* barra */}
       <div className="relative h-6 rounded-full bg-gray-100 overflow-visible mt-1 mb-7" aria-hidden>
         <div className={`absolute inset-y-0 left-0 rounded-full ${corBarra}`} style={{ width: pos(ind.faturamento) }} />

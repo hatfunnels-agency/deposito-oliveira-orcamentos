@@ -17,6 +17,7 @@ import { fechamentoMensal } from './fechamento';
 import { cartaoAgregado, conciliar } from './conciliacao';
 import { calcularCusto, carregarPagamentos, carregarTaxas, taxasVigentes } from './taxas';
 import { indicadoresMes, lerMetas } from './metas';
+import { operacaoDia } from './operacao';
 
 type Row = Record<string, any>;
 const brl = (n: number) => `R$ ${arred2(n).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`;
@@ -38,7 +39,7 @@ export async function panorama(): Promise<Panorama> {
       .then(r => r.totais.sugestoes)
       .catch(e => { console.error('[financeiro/panorama] conciliacao (previa) falhou:', c.nome, e); return 0; })));
 
-  const [saldos, receber, resumoCP, folha, dia, fech, pendentes, despesas, pagRecentes, pagCartao, contasHoje, agregadoMes, metas] = await Promise.all([
+  const [saldos, receber, resumoCP, folha, dia, fech, pendentes, despesas, pagRecentes, pagCartao, contasHoje, agregadoMes, metas, operacao] = await Promise.all([
     saldosAtuais(contas),
     calcularReceber(90),
     resumoContasPagar(hoje),
@@ -52,6 +53,7 @@ export async function panorama(): Promise<Panorama> {
     lerTudo<Row>(() => supabaseAdmin.from('contas_pagar').select('id, status').eq('vencimento', hoje).neq('status', 'cancelado')),
     cartaoAgregado(`${mes}-01`, hoje, { taxas, contas }),
     lerMetas(),
+    operacaoDia(hoje).catch(e => { console.error('[financeiro/panorama] operacao do dia falhou:', e); return null; }),
   ]);
 
   const sugestoesPendentes = (await previas).reduce((a, n) => a + n, 0);
@@ -116,9 +118,9 @@ export async function panorama(): Promise<Panorama> {
   if (resumoCP.qtd_hoje > 0) alerta('medio', `${resumoCP.qtd_hoje} conta(s) vencendo hoje: ${brl(resumoCP.hoje)}.`, 'pagar');
   for (const s of saldos) {
     if (s.tipo !== 'banco' && s.tipo !== 'adquirente') continue;
-    if (s.saldo_base === null) alerta('medio', `Informe o saldo de ${s.nome}: sem ele o disponível não fecha.`, 'panorama');
+    if (s.saldo_base === null) alerta('medio', `Informe o saldo de ${s.nome}: sem ele o disponível não fecha.`, 'painel');
     else if ((s.defasagem_dias ?? 0) > 2 || (s.pagos_apos_base > 0 && (s.defasagem_dias ?? 0) > 0)) {
-      alerta('medio', `Saldo de ${s.nome} informado há ${s.defasagem_dias} dia(s); o valor de hoje é estimado.`, 'panorama');
+      alerta('medio', `Saldo de ${s.nome} informado há ${s.defasagem_dias} dia(s); o valor de hoje é estimado.`, 'painel');
     }
   }
   for (const e of extratoAte) {
@@ -171,5 +173,6 @@ export async function panorama(): Promise<Panorama> {
     entradas_atrasadas: arred2(receber.resumo.vencido),
     alertas,
     indicadores: indicadoresMes(mes, hoje, fech, despesas, metas),
+    operacao,
   };
 }
