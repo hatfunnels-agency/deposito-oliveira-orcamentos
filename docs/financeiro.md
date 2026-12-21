@@ -16,8 +16,8 @@ Contratos entre API, lib e UI: `src/lib/financeiro/tipos.ts` (fonte da verdade; 
 | 4. Clientes com valor pendente, baixa pela atendente | Clientes a receber (única seção da atendente) | `receber.ts` | `/api/financeiro/receber` |
 | 5. Desconto da maquininha | Maquininha | `taxas.ts` | `/api/financeiro/taxas`, `/maquininha`, `/reembolsos` |
 | 6. Tabela de despesas fixas | Despesas fixas | `despesas-fixas.ts` | `/api/financeiro/despesas-fixas` |
-| 7. Líquido final do dia | Dia e Panorama | `dia.ts` | `/api/financeiro/dia-gestao` |
-| Panorama | Panorama | `panorama.ts`, `saldos.ts` | `/api/financeiro/panorama`, `/saldos` |
+| 7. Líquido final do dia | Caixa do dia (Bancos e cartão) | `dia.ts` | `/api/financeiro/dia-gestao` |
+| Painel (antigo Panorama) | Painel | `panorama.ts`, `operacao.ts`, `saldos.ts` | `/api/financeiro/panorama`, `/saldos` |
 | Fechamento mensal | Fechamento | `fechamento.ts`, `cmv.ts` | `/api/financeiro/fechamento` |
 | Simulador de cenários | Simulador | `simulador.ts` | `/api/financeiro/simulador` |
 | Fase 2: API de Conciliação Stone | Maquininha (bloco Stone) | `stone-conciliacao.ts`, `xml-min.ts` | `/api/financeiro/stone` |
@@ -27,7 +27,7 @@ Princípio: o que o sistema já sabe é derivado (vendas, pagamentos, folha, ext
 
 ## 2. Rotina humana (o que cabe no celular)
 
-- **Diário, dono (~2 min):** no Panorama, o cartão **Hoje** diz o que falta: tocar "Paguei" nas contas de hoje; informar o saldo do banco (um número) se não importou extrato. Compras no cartão e saídas em dinheiro entram pelo "Lançar pagamento" do Dia.
+- **Diário, dono (~2 min):** o **Painel** abre com a meta do mês (% já faturado contra o esperado para o dia), a operação de hoje (vendas, contatos no WhatsApp, entregas, orçamentos em aberto, atendimentos aguardando, estoque zerado) e o dinheiro. A rotina de extrato e categorização é dos assistentes (seção 13); o que travar aparece em Alertas. Compras no cartão e saídas em dinheiro entram pelo "Lançar pagamento" do Caixa do dia.
 - **Diário, atendente:** receber e cobrar clientes em "Clientes a receber" (no app principal e em `/financeiro`). É tudo que ela vê.
 - **Semanal (segunda):** subir o extrato do banco (OFX ou xlsx) e da Stone (OFX ou csv) em Extratos. A conciliação roda sozinha; só as **Sugestões** pedem um toque.
 - **Mensal (dia 2):** abrir o Fechamento. No dia 1 o cron já gerou as contas do mês.
@@ -128,7 +128,7 @@ Consequências práticas:
 ## 6. Configurar taxas e o reembolso do fornecedor
 
 1. **Maquininha › editor de taxas.** Informe a data a partir da qual a nova tabela vale e as linhas (modalidade, faixa de parcelas, MDR, modo e % de antecipação, dias de liquidação, % de reembolso, base). `PUT /api/financeiro/taxas` versiona: linha vigente que mudou ou saiu ganha `vigencia_fim = véspera`; as novas nascem com `vigencia_inicio` informada; linhas idênticas ficam. Nada é alterado in place.
-2. Linhas com observação "Valor padrão" geram alerta baixo no Panorama até alguém confirmar no contrato. O seed privado entrega a tabela inicial com esse rótulo.
+2. Linhas com observação "Valor padrão" geram alerta baixo no Painel até alguém confirmar no contrato. O seed privado entrega a tabela inicial com esse rótulo.
 3. **Reembolso do fornecedor de cimento (Votoran).** O acordo informado é parametrizado por faixa de parcelas na própria tabela (`reembolso_percentual`, `base_reembolso`, `teto_reembolso_mensal`) e rotulado "a confirmar" enquanto escopo, teto e forma não forem confirmados. O que foi efetivamente recebido entra em Maquininha › Reembolsos (ou `POST /api/financeiro/reembolsos`), com mês de referência e forma — inclusive crédito em compra, que não passa pelo banco.
 4. **Categorização automática da entrada.** A regra `('contraparte', 'VOTORAN')` → "CMV - Cimento" já existe e o par (campo, padrão) é único; por isso o reembolso é reconhecido por **outro campo**: `('descricao', 'VOTORAN')` e `('contraparte', 'VOTORANTIM')`, ambas com prioridade **11**, abaixo da regra de compra (10). A ordem importa: a guarda de sinal de `classificarPorRegras` pula regra de despesa em entrada e segue procurando, mas não protege `taxa_financeira` em saída — e no Itaú a descrição do boleto traz o nome do beneficiário. Com 11, saída casa com CMV e entrada cai no reembolso. Limite conhecido: um PIX recebido cuja descrição seja só "PIX RECEBIDO" e cuja contraparte seja o nome curto não casa por regra; cai na IA ou na revisão manual.
 
@@ -173,7 +173,7 @@ Documentação de referência (ler antes de mexer no parser): conciliacao.stone.
 1. **Migration pública** — `supabase/migrations/20261016_financeiro_gestao.sql`. Rode inteira no SQL Editor do projeto Supabase (ou pelo conector claude.ai Supabase, que escreve como `postgres`). É idempotente: `IF NOT EXISTS`, `ON CONFLICT DO NOTHING`, `DROP CONSTRAINT IF EXISTS` antes de recriar cada CHECK. Rodar de novo não estraga nada, inclusive depois do seed privado (os seeds públicos usam `DO NOTHING` e os UPDATEs de `grupo_gestao` só preenchem o que está nulo).
 2. **Seed privado** — `Financeiro/seed-financeiro-privado.sql`, só na máquina do dono (a pasta não está no git). Rode depois da migration (ele checa e aborta se as tabelas não existirem). Preenche valores e dias das despesas fixas, cadastra as dívidas e seus credores, a tabela inicial de taxas rotulada "Valor padrão", os documentos dos fornecedores lidos do extrato já importado e `configuracoes.financeiro_cnpj_proprio`, também lido do extrato. Idempotente.
 3. **Verificação** — as queries comentadas no fim de cada arquivo: contagem por tabela, `grupo_gestao` de cada categoria, as duas regras do reembolso com prioridade 11, CHECKs recriados e RLS ligado.
-4. **Na tela** — Despesas fixas sem selo "Confirmar valor" (só "Confirmar dia"), Maquininha com as taxas e o alerta de valor padrão, Panorama sem alerta de "despesa fixa com valor 0". Depois, `Gerar contas do mês` em A pagar ou esperar o cron das 06:00.
+4. **Na tela** — Despesas fixas sem selo "Confirmar valor" (só "Confirmar dia"), Maquininha com as taxas e o alerta de valor padrão, Painel sem alerta de "despesa fixa com valor 0". Depois, `Gerar contas do mês` em A pagar ou esperar o cron das 06:00.
 5. **Variáveis** — `CRON_SECRET` já existe. `STONE_CONCILIACAO_CHAVE` e `STONE_CODES` só na fase 2.
 
 Para adicionar uma despesa fixa ou um fornecedor depois, use a tela (ou `POST /api/financeiro/despesas-fixas` / `/fornecedores`): não precisa de migration. Mudanças de estrutura entram como nova migration em `supabase/migrations/`, no mesmo padrão: cabeçalho com o porquê, idempotente, RLS em tabela nova, sem número do negócio.
@@ -213,3 +213,11 @@ Desde dez/2026 uma tarefa agendada no Claude ("Financeiro do Depósito") lê o b
 - DRE do mês: o cron `/api/cron/fechamento` (dias 2 a 6, 06:30 BRT) calcula o Fechamento do mês anterior com `fechamentoMensal()` e guarda o retrato em `fechamentos_mensais` (migration `20261221_fechamentos_mensais.sql`). É o que a tarefa mensal do assistente lê para mandar a DRE. Roda cinco dias seguidos porque extrato e upload manual chegam atrasados; cada execução regrava o mês. `?mes=AAAA-MM` gera um mês específico. A tela Fechamento não lê essa tabela.
 - Contagem de estoque: a tarefa semanal pede a contagem dos produtos que mais saem e grava com `assistente_registrar_contagem(produto_id, contado, observacoes)` em `estoque_contagens` (migration `20261221_estoque_contagens.sql`). A função só registra a diferença entre o contado e o sistema; **não ajusta** `produtos.estoque_atual` — o ajuste continua na tela de Estoque.
 - Campanhas do Google Ads: o cron `/api/cron/google-ads` (todo dia, 06:45 BRT) copia para `google_ads_campanhas_dia` o gasto e o resultado por campanha (regrava os últimos 14 dias, porque a conversão offline chega atrasada) e para `google_ads_termos` os termos de busca dos últimos 30 dias (migration `20261221_google_ads_relatorio.sql`). Usa as credenciais do envio de conversão (`src/lib/google-ads.ts`) e só lê: nenhuma rota do app cria, pausa ou altera campanha, lance ou verba. A tarefa semanal do assistente lê essas tabelas e sugere; quem muda a conta é o dono. Versão da API em `GOOGLE_ADS_API_VERSION` (padrão `v26`, que sai do ar em nov/2027).
+
+## 14. Menu da Gestão
+
+Desde dez/2026 o menu tem 8 itens; telas vizinhas viraram abas dentro do item. A URL continua com a tela em `?secao=` (as chaves antigas valem; `panorama` abre o Painel).
+
+- **Painel** · **Vendas** · **Contas a pagar** (A pagar, Despesas fixas) · **Clientes a receber** · **Estoque** · **Resultado** (Fechamento do mês, Simulador) · **Equipe** (Funcionários, Base de conhecimento) · **Bancos e cartão** (Extratos, Conciliação, Maquininha, Caixa do dia).
+- **Bancos e cartão** fica no fim de propósito. O dia a dia é dos assistentes, mas as telas não foram removidas: é por elas que sobe o extrato que não entra sozinho (conta Stone até a API de extrato, Vloz e cartão uma vez por mês), que se vincula linha de extrato a conta paga, que se cadastram as taxas e que se sincroniza e fecha o caixa em dinheiro.
+- "Contatos no WhatsApp" no Painel conta clientes distintos por dia que o robô respondeu (`cliente_contatos`, chave `ia:`) ou repassou à atendente (`atendimento_fila`). Conversa tocada só pela atendente, fora do robô, não entra.

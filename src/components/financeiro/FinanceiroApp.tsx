@@ -4,15 +4,15 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import {
-  Gauge, CalendarDays, Receipt, Repeat, ArrowLeftRight, CreditCard, Scale, Calculator, Users, FileText, IdCard, BarChart3, Package, Camera, BookOpen, Zap,
+  Gauge, Receipt, Scale, Users, Landmark, IdCard, BarChart3, Package, Camera, BookOpen, Zap,
   Menu, LogOut, ArrowLeft, X, type LucideIcon,
 } from 'lucide-react';
 import { supabaseBrowser } from '@/lib/supabase-client';
 import { apiFinanceiro } from '@/lib/financeiro/cliente-api';
 import type { ContextoFinanceiro, Papel } from '@/lib/financeiro/tipos';
 import ExtratosTab from '@/components/ExtratosTab';
-import { Carregando, ContextoFinanceiroProvider, Erro } from './Comuns';
-import Panorama from './Panorama';
+import { Abas, Carregando, ContextoFinanceiroProvider, Erro } from './Comuns';
+import Painel from './Painel';
 import Dia from './Dia';
 import ContasPagar from './ContasPagar';
 import DespesasFixas from './DespesasFixas';
@@ -31,30 +31,40 @@ import LancarPorFoto from './LancarPorFoto';
 // Casca da /financeiro: sessao, papel, menu lateral e a secao ativa em
 // ?secao=. Admin ve tudo; atendente so "Clientes a receber"; motorista
 // volta pro sistema.
+//
+// O menu tem poucos itens; alguns juntam telas vizinhas em abas (ex.: Contas
+// = A pagar + Despesas fixas). A URL continua guardando a tela (?secao=),
+// entao os links antigos e os LinkSecao espalhados seguem funcionando.
 
 export type Secao =
-  | 'panorama' | 'dia' | 'pagar' | 'despesas' | 'conciliacao' | 'maquininha'
+  | 'painel' | 'dia' | 'pagar' | 'despesas' | 'conciliacao' | 'maquininha'
   | 'fechamento' | 'simulador' | 'receber' | 'extratos' | 'funcionarios' | 'vendas' | 'estoque' | 'conhecimento' | 'rapido';
 
-const SECOES: Array<{ key: Secao; rotulo: string; icone: LucideIcon; titulo: string }> = [
-  { key: 'rapido', rotulo: 'Rápido', icone: Zap, titulo: 'Rápido' },
-  { key: 'panorama', rotulo: 'Panorama', icone: Gauge, titulo: 'Panorama' },
-  { key: 'dia', rotulo: 'Dia', icone: CalendarDays, titulo: 'Dia' },
-  { key: 'pagar', rotulo: 'A pagar', icone: Receipt, titulo: 'Contas a pagar' },
-  { key: 'estoque', rotulo: 'Estoque', icone: Package, titulo: 'Estoque' },
-  { key: 'despesas', rotulo: 'Despesas fixas', icone: Repeat, titulo: 'Despesas fixas' },
-  { key: 'conciliacao', rotulo: 'Conciliação', icone: ArrowLeftRight, titulo: 'Conciliação bancária' },
-  { key: 'maquininha', rotulo: 'Maquininha', icone: CreditCard, titulo: 'Maquininha' },
-  { key: 'fechamento', rotulo: 'Fechamento', icone: Scale, titulo: 'Fechamento do mês' },
-  { key: 'simulador', rotulo: 'Simulador', icone: Calculator, titulo: 'Simulador de cenários' },
-  { key: 'vendas', rotulo: 'Vendas', icone: BarChart3, titulo: 'Vendas (dashboard)' },
-  { key: 'funcionarios', rotulo: 'Funcionários', icone: IdCard, titulo: 'Funcionários' },
-  { key: 'conhecimento', rotulo: 'Base de conhecimento', icone: BookOpen, titulo: 'Base de conhecimento' },
-  { key: 'receber', rotulo: 'Clientes a receber', icone: Users, titulo: 'Clientes a receber' },
-  { key: 'extratos', rotulo: 'Extratos', icone: FileText, titulo: 'Extratos' },
+interface ItemMenu { key: string; rotulo: string; icone: LucideIcon; titulo: string; telas: Array<{ key: Secao; rotulo: string }> }
+
+const MENU: ItemMenu[] = [
+  { key: 'rapido', rotulo: 'Rápido', icone: Zap, titulo: 'Rápido', telas: [{ key: 'rapido', rotulo: 'Rápido' }] },
+  { key: 'painel', rotulo: 'Painel', icone: Gauge, titulo: 'Painel', telas: [{ key: 'painel', rotulo: 'Painel' }] },
+  { key: 'vendas', rotulo: 'Vendas', icone: BarChart3, titulo: 'Vendas', telas: [{ key: 'vendas', rotulo: 'Vendas' }] },
+  { key: 'contas', rotulo: 'Contas a pagar', icone: Receipt, titulo: 'Contas a pagar', telas: [{ key: 'pagar', rotulo: 'A pagar' }, { key: 'despesas', rotulo: 'Despesas fixas' }] },
+  { key: 'receber', rotulo: 'Clientes a receber', icone: Users, titulo: 'Clientes a receber', telas: [{ key: 'receber', rotulo: 'Clientes a receber' }] },
+  { key: 'estoque', rotulo: 'Estoque', icone: Package, titulo: 'Estoque', telas: [{ key: 'estoque', rotulo: 'Estoque' }] },
+  { key: 'resultado', rotulo: 'Resultado', icone: Scale, titulo: 'Resultado', telas: [{ key: 'fechamento', rotulo: 'Fechamento do mês' }, { key: 'simulador', rotulo: 'Simulador' }] },
+  { key: 'equipe', rotulo: 'Equipe', icone: IdCard, titulo: 'Equipe', telas: [{ key: 'funcionarios', rotulo: 'Funcionários' }, { key: 'conhecimento', rotulo: 'Base de conhecimento' }] },
+  // Fim do menu de proposito: o dia a dia e dos assistentes. Fica para subir
+  // extrato que nao entra sozinho, vincular linha a conta, cadastrar taxa e
+  // fechar o caixa em dinheiro (a tela Dia, unica que sincroniza o caixa).
+  { key: 'bancos', rotulo: 'Bancos e cartão', icone: Landmark, titulo: 'Bancos e cartão', telas: [{ key: 'extratos', rotulo: 'Extratos' }, { key: 'conciliacao', rotulo: 'Conciliação' }, { key: 'maquininha', rotulo: 'Maquininha' }, { key: 'dia', rotulo: 'Caixa do dia' }] },
 ];
 
-const ehSecao = (s: string | null): s is Secao => SECOES.some(x => x.key === s);
+// Chaves antigas de ?secao= que mudaram de nome ou sairam do menu.
+const APELIDOS: Record<string, Secao> = { panorama: 'painel' };
+
+const resolverSecao = (s: string | null): Secao | null => {
+  if (!s) return null;
+  const k = APELIDOS[s] ?? s;
+  return MENU.some(m => m.telas.some(t => t.key === k)) ? (k as Secao) : null;
+};
 
 interface Usuario { id: string; nome: string; papel: Papel }
 
@@ -97,9 +107,9 @@ export default function FinanceiroApp() {
   const papel = usuario?.papel ?? null;
   const secaoUrl = params.get('secao');
   // No celular a Gestao abre no "Rapido" (vale, mercadoria, entregas); no
-  // computador, no Panorama.
+  // computador, no Painel.
   const [celular] = useState(() => typeof window !== 'undefined' && window.innerWidth < 768);
-  const secao: Secao = papel === 'atendente' ? 'receber' : ehSecao(secaoUrl) ? secaoUrl : celular ? 'rapido' : 'panorama';
+  const secao: Secao = papel === 'atendente' ? 'receber' : resolverSecao(secaoUrl) ?? (celular ? 'rapido' : 'painel');
 
   const irPara = useCallback((s: Secao) => {
     router.replace(`/financeiro?secao=${s}`);
@@ -144,12 +154,12 @@ export default function FinanceiroApp() {
   }
 
   // 'rapido' e a tela do gerente no celular: no computador nem aparece no menu.
-  const secoesVisiveis = usuario.papel === 'admin' ? SECOES.filter(s => s.key !== 'rapido' || celular) : SECOES.filter(s => s.key === 'receber');
-  const atual = SECOES.find(s => s.key === secao) ?? SECOES[0];
+  const menuVisivel = usuario.papel === 'admin' ? MENU.filter(m => m.key !== 'rapido' || celular) : MENU.filter(m => m.key === 'receber');
+  const atual = MENU.find(m => m.telas.some(t => t.key === secao)) ?? MENU[1];
 
   let conteudo: ReactNode;
   switch (secao) {
-    case 'panorama': conteudo = <Panorama />; break;
+    case 'painel': conteudo = <Painel />; break;
     case 'dia': conteudo = <Dia />; break;
     case 'pagar': conteudo = <ContasPagar />; break;
     case 'despesas': conteudo = <DespesasFixas />; break;
@@ -190,11 +200,11 @@ export default function FinanceiroApp() {
           </div>
 
           <nav className="flex flex-col gap-1 overflow-y-auto">
-            {secoesVisiveis.map(s => {
+            {menuVisivel.map(s => {
               const Icone = s.icone;
-              const ativo = s.key === secao;
+              const ativo = s.key === atual.key;
               return (
-                <button key={s.key} type="button" onClick={() => irPara(s.key)}
+                <button key={s.key} type="button" onClick={() => irPara(s.telas[0].key)}
                   className={`flex items-center gap-3 rounded-lg px-4 py-3 text-sm font-medium transition-colors ${ativo ? 'bg-[#F7941D] text-white' : 'text-slate-300 hover:bg-slate-700'}`}>
                   <Icone size={20} />
                   <span className="flex-1 text-left">{s.rotulo}</span>
@@ -243,6 +253,9 @@ export default function FinanceiroApp() {
           <main className="max-w-6xl mx-auto w-full px-4 pt-4 pb-10 flex-1">
             {usuario.papel === 'admin' && erroCtx && (
               <Erro className="mb-4" mensagem={`Contexto financeiro: ${erroCtx}`} onTentar={carregarContexto} />
+            )}
+            {usuario.papel === 'admin' && atual.telas.length > 1 && (
+              <Abas className="mb-4" opcoes={atual.telas} valor={secao} onChange={irPara} />
             )}
             <div key={`${secao}-${versaoSecao}`}>{conteudo}</div>
           </main>

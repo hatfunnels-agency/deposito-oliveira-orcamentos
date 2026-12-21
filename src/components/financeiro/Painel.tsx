@@ -1,22 +1,24 @@
 'use client';
 
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
-import { CircleCheck, Circle, RefreshCw, TriangleAlert, Info } from 'lucide-react';
-import type { Alerta, Panorama as PanoramaDados, SaldoConta } from '@/lib/financeiro/tipos';
+import { RefreshCw, TriangleAlert, Info } from 'lucide-react';
+import type { Alerta, OperacaoDia, Panorama as PanoramaDados, SaldoConta } from '@/lib/financeiro/tipos';
 import { apiFinanceiro } from '@/lib/financeiro/cliente-api';
 import { brl, dataBR, dataCurta, hojeBRT, pct, rotuloMes } from '@/lib/financeiro/formato';
 import { FluxoCaixa30d } from './Graficos';
 import IndicadoresMeta from './IndicadoresMeta';
 import {
-  Aviso, BotaoPrimario, BotaoSecundario, Campo, CampoMoeda, Carregando, Cartao, Erro, INPUT, LinhaValor,
+  Aviso, BotaoPrimario, BotaoSecundario, Campo, CampoMoeda, Carregando, Cartao, Erro, Estatistica, INPUT, LinhaValor,
   LinkSecao, Modal, Selo,
 } from './Comuns';
 
-// Primeira tela do Roger de manha: o cartao "Hoje" diz o que falta fazer e
-// os demais resumem cada secao. Numero de fonte parcial sempre vem com selo
-// — nunca um valor "limpo" que pareca conferido.
+// Primeira tela do Roger de manha (antigo Panorama): a meta do mes, a
+// operacao do dia (vendas, WhatsApp, entregas, orcamentos, estoque) e o
+// dinheiro. A rotina de extrato e conciliacao saiu daqui: quem cuida sao os
+// assistentes, e o que travar aparece em Alertas. Numero de fonte parcial
+// sempre vem com selo — nunca um valor "limpo" que pareca conferido.
 
-export default function Panorama() {
+export default function Painel() {
   const [dados, setDados] = useState<PanoramaDados | null>(null);
   const [carregando, setCarregando] = useState(true);
   const [erro, setErro] = useState<string | null>(null);
@@ -28,7 +30,7 @@ export default function Panorama() {
     try {
       setDados(await apiFinanceiro<PanoramaDados>('/api/financeiro/panorama'));
     } catch (e) {
-      setErro(e instanceof Error ? e.message : 'Erro ao carregar o panorama');
+      setErro(e instanceof Error ? e.message : 'Erro ao carregar o painel');
     } finally {
       setCarregando(false);
     }
@@ -36,20 +38,18 @@ export default function Panorama() {
 
   useEffect(() => { carregar(); }, [carregar]);
 
-  if (carregando && !dados) return <Carregando texto="Montando o panorama…" />;
+  if (carregando && !dados) return <Carregando texto="Montando o painel…" />;
   if (erro && !dados) return <Erro mensagem={erro} onTentar={carregar} />;
   if (!dados) return null;
 
-  const { checklist, a_receber, a_pagar, dia, mes, maquininha_mes } = dados;
+  const { a_receber, a_pagar, mes } = dados;
   const contasBanco = dados.contas.filter(c => c.tipo === 'banco' || c.tipo === 'adquirente');
-  const taxaTabelaPct = maquininha_mes.volume > 0 ? (maquininha_mes.custo_estimado / maquininha_mes.volume) * 100 : null;
-  const extratoVelho = checklist.extrato_ate.filter(e => e.dias === null || e.dias > 7);
 
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <div>
-          <h2 className="text-lg font-bold text-gray-800">Panorama</h2>
+          <h2 className="text-lg font-bold text-gray-800">Painel</h2>
           <p className="text-xs text-gray-500">{dataBR(dados.hoje)}</p>
         </div>
         <button type="button" onClick={carregar} className="inline-flex items-center gap-1 text-xs text-[#C96F00] hover:underline min-h-[40px] px-2">
@@ -61,37 +61,9 @@ export default function Panorama() {
 
       {dados.indicadores && <IndicadoresMeta ind={dados.indicadores} onSalvo={carregar} />}
 
-      {/* Hoje: a rotina de 2 minutos */}
-      <Cartao titulo="Hoje" descricao="O que ainda falta na rotina do dia."
-        acao={!checklist.saldo_informado_hoje && <BotaoSecundario onClick={() => setInformando(true)}>Informar saldo</BotaoSecundario>}>
-        <ul className="space-y-1.5 text-sm">
-          <ItemChecklist ok={checklist.saldo_informado_hoje}>
-            {checklist.saldo_informado_hoje ? 'Saldo do banco informado hoje' : 'Saldo do banco ainda não informado hoje (ou importe o extrato)'}
-          </ItemChecklist>
-          <ItemChecklist ok={checklist.contas_hoje.total === 0 || checklist.contas_hoje.pagas >= checklist.contas_hoje.total}>
-            <LinkSecao secao="pagar">
-              Contas de hoje: {checklist.contas_hoje.pagas} de {checklist.contas_hoje.total} pagas
-            </LinkSecao>
-          </ItemChecklist>
-          {checklist.extrato_ate.map(e => (
-            <ItemChecklist key={e.conta} ok={e.dias !== null && e.dias <= 7}>
-              <LinkSecao secao="extratos">
-                Extrato {e.conta}: {e.data ? `até ${dataCurta(e.data)}${e.dias !== null ? ` (${e.dias} dia${e.dias === 1 ? '' : 's'})` : ''}` : 'nunca importado'}
-              </LinkSecao>
-            </ItemChecklist>
-          ))}
-          <ItemChecklist ok={checklist.sugestoes_pendentes === 0}>
-            <LinkSecao secao="conciliacao">
-              {checklist.sugestoes_pendentes === 0 ? 'Nenhuma sugestão de conciliação pendente' : `${checklist.sugestoes_pendentes} sugestão(ões) de conciliação para confirmar`}
-            </LinkSecao>
-          </ItemChecklist>
-          {checklist.a_confirmar > 0 && (
-            <ItemChecklist ok={false}>
-              <LinkSecao secao="pagar">{checklist.a_confirmar} conta(s) retroativa(s) aguardando “já pagou?”</LinkSecao>
-            </ItemChecklist>
-          )}
-        </ul>
-      </Cartao>
+      {dados.operacao
+        ? <Operacao op={dados.operacao} />
+        : <Aviso tom="alerta">Não consegui ler a operação do dia (vendas, WhatsApp, entregas). O resto do painel segue valendo.</Aviso>}
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         {/* Em conta */}
@@ -130,16 +102,6 @@ export default function Panorama() {
           )}
         </Cartao>
 
-        {/* Liquido do dia */}
-        <Cartao titulo="Líquido do dia" selo={dia.status === 'parcial' ? <Selo tom="amarelo" titulo="Falta extrato de alguma conta no dia">parcial</Selo> : <Selo tom="verde">completo</Selo>}
-          acao={<LinkSecao secao="dia" className="text-xs">ver o dia →</LinkSecao>}>
-          <LinhaValor rotulo="Recebido bruto" valor={brl(dia.recebido_bruto)} />
-          <LinhaValor rotulo="(−) Taxas da maquininha" valor={brl(-dia.taxas)} tom="vermelho" />
-          <LinhaValor rotulo="= Recebido líquido" valor={brl(dia.recebido_liquido)} />
-          <LinhaValor rotulo="(−) Pago no dia" valor={brl(-dia.pago)} tom="vermelho" />
-          <LinhaValor destaque rotulo="= Líquido do dia" valor={brl(dia.liquido_dia)} tom={dia.liquido_dia < 0 ? 'vermelho' : 'verde'} />
-        </Cartao>
-
         {/* Mes */}
         <Cartao titulo={`Mês · ${rotuloMes(mes.mes)}`} acao={<LinkSecao secao="fechamento" className="text-xs">fechamento →</LinkSecao>}>
           <LinhaValor rotulo="Faturamento" valor={brl(mes.faturamento)} />
@@ -150,16 +112,6 @@ export default function Panorama() {
             selo={<Selo tom="cinza" titulo={`${mes.dias_uteis_passados} de ${mes.dias_uteis_total} dias úteis`}>ritmo atual</Selo>} />
         </Cartao>
 
-        {/* Maquininha */}
-        <Cartao titulo="Maquininha no mês" acao={<LinkSecao secao="maquininha" className="text-xs">detalhes →</LinkSecao>}>
-          <LinhaValor rotulo="Volume no cartão" valor={brl(maquininha_mes.volume)} />
-          <LinhaValor rotulo="Custo pela tabela" valor={`${brl(maquininha_mes.custo_estimado)}${taxaTabelaPct !== null ? ` (${pct(taxaTabelaPct, 2)})` : ''}`} selo={<Selo tom="cinza">estimado</Selo>} />
-          <LinhaValor rotulo="Taxa efetiva real (extrato)"
-            valor={maquininha_mes.taxa_efetiva_extrato_pct === null ? 'sem extrato Stone' : pct(maquininha_mes.taxa_efetiva_extrato_pct, 2)}
-            tom={maquininha_mes.taxa_efetiva_extrato_pct === null ? 'cinza' : undefined} />
-          <LinhaValor rotulo="Reembolso previsto × recebido" valor={`${brl(maquininha_mes.reembolso_previsto)} × ${brl(maquininha_mes.reembolso_recebido)}`} selo={<Selo tom="amarelo">a confirmar</Selo>} />
-          <LinhaValor rotulo="Custo líquido previsto" valor={brl(maquininha_mes.custo_liquido_previsto)} />
-        </Cartao>
       </div>
 
       {/* Alertas */}
@@ -168,9 +120,6 @@ export default function Panorama() {
           <ul className="space-y-1.5">
             {dados.alertas.map((a, i) => <LinhaAlerta key={`${a.secao}-${i}`} a={a} />)}
           </ul>
-        )}
-        {extratoVelho.length > 0 && dados.alertas.length === 0 && (
-          <Aviso tom="alerta">Extrato de {extratoVelho.map(e => e.conta).join(', ')} com mais de 7 dias: a conciliação e o líquido do dia ficam parciais.</Aviso>
         )}
       </Cartao>
 
@@ -186,12 +135,31 @@ export default function Panorama() {
   );
 }
 
-function ItemChecklist({ ok, children }: { ok: boolean; children: ReactNode }) {
+// Operacao do dia: o que move o negocio alem do dinheiro em conta.
+function Operacao({ op }: { op: OperacaoDia }) {
+  const { vendas, whatsapp, entregas, orcamentos, estoque } = op;
+  const ticket = vendas.pedidos_hoje > 0 ? vendas.hoje / vendas.pedidos_hoje : null;
   return (
-    <li className="flex items-start gap-2">
-      {ok ? <CircleCheck className="w-4 h-4 text-emerald-600 mt-0.5 shrink-0" /> : <Circle className="w-4 h-4 text-amber-500 mt-0.5 shrink-0" />}
-      <span className={ok ? 'text-gray-600' : 'text-gray-800'}>{children}</span>
-    </li>
+    <section>
+      <h3 className="text-sm font-semibold text-gray-700 mb-2">Operação hoje</h3>
+      <div className="grid grid-cols-2 lg:grid-cols-3 gap-3">
+        <Estatistica rotulo="Vendas hoje" valor={brl(vendas.hoje)}
+          detalhe={<>{vendas.pedidos_hoje} pedido(s){ticket !== null && ` · ticket ${brl(ticket)}`} · ontem {brl(vendas.ontem)} · <LinkSecao secao="vendas">ver vendas</LinkSecao></>} />
+        <Estatistica rotulo="Contatos no WhatsApp" valor={whatsapp.hoje}
+          detalhe={`clientes que chamaram hoje · ontem ${whatsapp.ontem} · ${whatsapp.semana} em 7 dias`} />
+        <Estatistica rotulo="Entregas feitas hoje" valor={entregas.feitas_hoje}
+          tom={entregas.atrasadas > 0 ? 'vermelho' : 'neutro'}
+          detalhe={`${entregas.para_hoje} ainda para hoje · ${entregas.atrasadas} atrasada(s) · ${entregas.amanha} para amanhã · ${entregas.feitas_semana} em 7 dias`} />
+        <Estatistica rotulo="Orçamentos em aberto (7 dias)" valor={orcamentos.abertos_7d}
+          detalhe={`${brl(orcamentos.valor_abertos_7d)} esperando resposta · ${orcamentos.criados_hoje} de hoje`} />
+        <Estatistica rotulo="Atendimentos aguardando" valor={whatsapp.aguardando_7d}
+          tom={whatsapp.aguardando_7d > 0 ? 'amarelo' : 'verde'}
+          detalhe={`repassados pelo robô nos últimos 7 dias e não resolvidos · ${whatsapp.aguardando_total} no total`} />
+        <Estatistica rotulo="Estoque zerado" valor={`${estoque.zerados} de ${estoque.estocaveis}`}
+          tom={estoque.zerados > 0 ? 'amarelo' : 'verde'}
+          detalhe={<>produtos de estoque com saldo zero no sistema · <LinkSecao secao="estoque">ver estoque</LinkSecao>{entregas.sem_data > 0 && ` · ${entregas.sem_data} entrega(s) sem data`}</>} />
+      </div>
+    </section>
   );
 }
 

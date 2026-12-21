@@ -694,6 +694,19 @@ export interface Panorama {
   entradas_atrasadas: number;
   alertas: Alerta[];
   indicadores: IndicadoresMes;
+  operacao: OperacaoDia | null;   // null: a leitura falhou (o resto do Painel segue)
+}
+
+// Operacao do dia (Painel): o que o dono olha alem do dinheiro.
+export interface OperacaoDia {
+  vendas: { hoje: number; pedidos_hoje: number; ontem: number; pedidos_ontem: number; semana: number; pedidos_semana: number };
+  orcamentos: { criados_hoje: number; abertos_7d: number; valor_abertos_7d: number };
+  // Clientes distintos que escreveram no WhatsApp e passaram pelo robo
+  // (respondidos pela IA ou repassados a atendente). Conversa tocada so
+  // pela atendente, fora do robo, nao aparece.
+  whatsapp: { hoje: number; ontem: number; semana: number; aguardando_7d: number; aguardando_total: number };
+  entregas: { feitas_hoje: number; para_hoje: number; atrasadas: number; sem_data: number; amanha: number; feitas_semana: number };
+  estoque: { estocaveis: number; zerados: number };
 }
 
 // ------------------------------------------------------------
