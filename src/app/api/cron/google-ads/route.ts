@@ -2,10 +2,13 @@ import { NextRequest, NextResponse } from 'next/server';
 import { timingSafeEqual } from 'crypto';
 import { supabaseAdmin } from '@/lib/supabase';
 import { googleAdsConfigurado } from '@/lib/google-ads';
-import { campanhasPorDia, termosDeBusca } from '@/lib/google-ads-relatorio';
+import { campanhasPorDia, negativarTermo, reduzirVerba, termosDeBusca } from '@/lib/google-ads-relatorio';
 
 export const dynamic = 'force-dynamic';
-export const maxDuration = 60;
+export const maxDuration = 120;
+
+// Teto por execucao; o assistente enfileira, quem limita e este codigo.
+const MAX_NEGATIVACOES_POR_EXECUCAO = 10;
 
 // Data AAAA-MM-DD em Sao Paulo, `dias` atras.
 function diaSP(dias: number): string {
@@ -20,7 +23,12 @@ function diaSP(dias: number): string {
 // Copia para o banco o que o assistente de campanhas (tarefa agendada no
 // Claude, docs/financeiro.md secao 13) precisa ler, porque ele so alcanca o
 // banco: gasto e resultado por campanha por dia, e os termos de busca dos
-// ultimos 30 dias. So LE do Google Ads; nao altera nada na conta.
+// ultimos 30 dias.
+//
+// Depois executa a fila google_ads_acoes (status 'pendente'), que o assistente
+// preenche pela funcao assistente_google_ads_acao: REDUZIR verba diaria e
+// NEGATIVAR termo. Sao as unicas alteracoes na conta; aumentar verba, criar,
+// pausar ou apagar campanha e mudar lance nao existem aqui.
 //
 // Regrava os ultimos 14 dias a cada execucao: a conversao offline ("Venda
 // Confirmada") chega dias depois do clique e o Google reatribui para tras.
@@ -67,7 +75,38 @@ export async function GET(request: NextRequest) {
       console.error('[cron google-ads] termos de busca', e);
     }
 
-    const payload = { ok: true, timestamp: agora, linhas_campanha: dias.length, termos: termosGravados, erro_termos: erroTermos };
+    // ----- fila de acoes do assistente -----
+    const acoes = { feitas: 0, erros: [] as string[] };
+    const { data: fila, error: errFila } = await supabaseAdmin.from('google_ads_acoes')
+      .select('id, tipo, campanha_id, termo, correspondencia, valor').eq('status', 'pendente')
+      .order('criado_em', { ascending: true }).limit(50);
+    if (errFila) acoes.erros.push(errFila.message);
+    let negativadas = 0;
+    for (const a of fila || []) {
+      const fechar = (status: 'feito' | 'erro', detalhe: string | null, antes: unknown = null) =>
+        supabaseAdmin.from('google_ads_acoes').update({ status, detalhe, antes, executado_em: new Date().toISOString() }).eq('id', a.id);
+      try {
+        if (a.tipo === 'reduzir_verba') {
+          const anterior = await reduzirVerba(String(a.campanha_id), Number(a.valor));
+          await fechar('feito', null, { orcamento_diario: anterior });
+        } else if (a.tipo === 'negativar_termo') {
+          if (negativadas >= MAX_NEGATIVACOES_POR_EXECUCAO) continue;      // fica pendente pra amanha
+          await negativarTermo(String(a.campanha_id), String(a.termo), a.correspondencia === 'EXACT' ? 'EXACT' : 'PHRASE');
+          negativadas++;
+          await fechar('feito', null);
+        } else {
+          await fechar('erro', `tipo desconhecido: ${a.tipo}`);
+          continue;
+        }
+        acoes.feitas++;
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : 'erro';
+        acoes.erros.push(`${a.tipo} ${a.id}: ${msg}`);
+        await fechar('erro', msg.slice(0, 500));
+      }
+    }
+
+    const payload = { ok: true, timestamp: agora, linhas_campanha: dias.length, termos: termosGravados, erro_termos: erroTermos, acoes };
     console.log('[cron google-ads]', JSON.stringify(payload));
     return NextResponse.json(payload);
   } catch (e) {
