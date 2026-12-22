@@ -1,6 +1,8 @@
-// Leitura de relatorios do Google Ads (GAQL, Google Ads API REST) para o
-// assistente de campanhas (tarefa agendada no Claude, docs/financeiro.md
-// secao 13). So LE: nada aqui cria, pausa ou altera campanha, lance ou verba.
+// Google Ads (Google Ads API REST) para o assistente de campanhas (tarefa
+// agendada no Claude, docs/financeiro.md secao 13): leitura por GAQL e as
+// DUAS alteracoes que o assistente pode pedir pela fila google_ads_acoes:
+// REDUZIR a verba diaria de uma campanha e NEGATIVAR um termo de busca.
+// Nada aqui aumenta verba, cria, pausa ou apaga campanha, nem muda lance.
 //
 // Usa as mesmas credenciais do envio de conversao offline
 // (src/lib/google-ads.ts); o refresh token precisa do escopo adwords.
@@ -106,21 +108,22 @@ export type TermoBusca = {
   valor_conversoes: number;
 };
 
-// Termos de busca do periodo, somados, os 300 que mais gastaram. Campanhas
-// sem termo de busca (ex.: Performance Max) simplesmente nao aparecem.
+// Termos de busca do periodo, somados, os 300 que mais gastaram. Usa
+// campaign_search_term_view, que cobre Performance Max (search_term_view nao
+// cobre, e a conta roda PMax).
 export async function termosDeBusca(de: string, ate: string): Promise<TermoBusca[]> {
   const linhas = await consultar(
-    `SELECT search_term_view.search_term, campaign.id, campaign.name, ` +
+    `SELECT campaign_search_term_view.search_term, campaign.id, campaign.name, ` +
       `metrics.impressions, metrics.clicks, metrics.cost_micros, ` +
       `metrics.conversions, metrics.conversions_value ` +
-      `FROM search_term_view ` +
+      `FROM campaign_search_term_view ` +
       `WHERE segments.date BETWEEN '${de}' AND '${ate}' AND metrics.clicks > 0 ` +
       `ORDER BY metrics.cost_micros DESC LIMIT 300`,
   );
-  // A view vem por grupo de anuncio: soma por termo + campanha.
+  // Soma por termo + campanha (a API pode devolver o mesmo termo em mais de uma linha).
   const mapa = new Map<string, TermoBusca>();
   for (const l of linhas) {
-    const termo = String(l.searchTermView?.searchTerm ?? "").trim();
+    const termo = String(l.campaignSearchTermView?.searchTerm ?? "").trim();
     const campanha_id = String(l.campaign?.id);
     if (!termo) continue;
     const chave = `${campanha_id}|${termo}`;
@@ -135,4 +138,62 @@ export async function termosDeBusca(de: string, ate: string): Promise<TermoBusca
     mapa.set(chave, t);
   }
   return [...mapa.values()];
+}
+
+// ---------------------------------------------------------------------------
+// Alteracoes (so as duas da fila)
+// ---------------------------------------------------------------------------
+
+// Piso da verba diaria: abaixo disso a campanha praticamente para, e parar
+// campanha nao e decisao do assistente.
+export const VERBA_MINIMA_DIA = 20;
+
+async function alterar(recurso: string, operations: unknown[]): Promise<void> {
+  const token = await getAccessToken();
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${token}`,
+    "Content-Type": "application/json",
+    "login-customer-id": LOGIN_CUSTOMER_ID,
+  };
+  if (DEVELOPER_TOKEN) headers["developer-token"] = DEVELOPER_TOKEN;
+  const resp = await fetch(`https://googleads.googleapis.com/${API_VERSION}/customers/${CUSTOMER_ID}/${recurso}:mutate`, {
+    method: "POST", headers, body: JSON.stringify({ operations }), cache: "no-store",
+  });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok) throw new Error(`Google Ads API HTTP ${resp.status}: ${JSON.stringify(data).slice(0, 600)}`);
+}
+
+/**
+ * Reduz a verba diaria da campanha para `novoValor` (reais). Confere o valor
+ * AO VIVO antes: recusa se nao for reducao, se ficar abaixo do piso ou se o
+ * orcamento for compartilhado com outras campanhas. Devolve a verba anterior.
+ */
+export async function reduzirVerba(campanhaId: string, novoValor: number): Promise<number> {
+  const id = campanhaId.replace(/\D/g, "");
+  if (!id) throw new Error("campanha invalida");
+  const linhas = await consultar(
+    `SELECT campaign.id, campaign_budget.resource_name, campaign_budget.amount_micros, campaign_budget.explicitly_shared ` +
+      `FROM campaign WHERE campaign.id = ${id}`,
+  );
+  const b = linhas[0]?.campaignBudget;
+  if (!b?.resourceName) throw new Error("campanha ou orcamento nao encontrado");
+  if (b.explicitlyShared) throw new Error("orcamento compartilhado entre campanhas: nao altero");
+  const atual = reais(b.amountMicros);
+  const novo = arred2(novoValor);
+  if (!(novo < atual)) throw new Error(`nao e reducao: verba atual R$ ${atual}, pedido R$ ${novo}`);
+  if (novo < VERBA_MINIMA_DIA) throw new Error(`abaixo do piso de R$ ${VERBA_MINIMA_DIA} por dia`);
+  await alterar("campaignBudgets", [
+    { update: { resourceName: b.resourceName, amountMicros: String(Math.round(novo * 1_000_000)) }, updateMask: "amount_micros" },
+  ]);
+  return atual;
+}
+
+/** Adiciona `termo` como palavra-chave negativa da campanha (frase ou exata). */
+export async function negativarTermo(campanhaId: string, termo: string, correspondencia: "PHRASE" | "EXACT"): Promise<void> {
+  const id = campanhaId.replace(/\D/g, "");
+  const texto = termo.trim();
+  if (!id || !texto) throw new Error("campanha ou termo invalido");
+  await alterar("campaignCriteria", [
+    { create: { campaign: `customers/${CUSTOMER_ID}/campaigns/${id}`, negative: true, keyword: { text: texto, matchType: correspondencia } } },
+  ]);
 }
