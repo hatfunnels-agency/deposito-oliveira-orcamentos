@@ -16,7 +16,27 @@ const pagina = (titulo: string, texto: string, ok: boolean) => new NextResponse(
 // aparece na pagina. So conclui para admin logado e com o `state` que esta
 // sessao gerou (cookie), para ninguem ligar outra conta do Google por link.
 export async function GET(request: NextRequest) {
-  const p = request.nextUrl.searchParams;
+  return concluir(request, request.nextUrl.searchParams);
+}
+
+// POST: o admin colou o endereco da pagina 127.0.0.1 (cliente OAuth de
+// computador, ver MODO_COLAR em src/lib/google-perfil.ts). Mesma conferencia
+// de sessao e de `state` do GET.
+export async function POST(request: NextRequest) {
+  let colado = '';
+  try {
+    colado = String((await request.formData()).get('endereco') ?? '').trim();
+  } catch { /* cai no erro abaixo */ }
+  let p: URLSearchParams;
+  try {
+    p = new URL(colado).searchParams;
+  } catch {
+    return pagina('Endereço inválido', 'Cole o endereço inteiro da página que não abriu, começando com http://127.0.0.1:8765.', false);
+  }
+  return concluir(request, p);
+}
+
+async function concluir(request: NextRequest, p: URLSearchParams) {
   if (!(await ehAdminPeloCookie(request))) return pagina('Sessão expirada', 'Faça login como administrador e tente de novo.', false);
   const esperado = request.cookies.get('google_perfil_state')?.value;
   if (!esperado || p.get('state') !== esperado) return pagina('Autorização inválida', 'O pedido não partiu desta sessão. Abra o link de autorização de novo.', false);
