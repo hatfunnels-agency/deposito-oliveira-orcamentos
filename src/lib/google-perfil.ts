@@ -20,7 +20,16 @@ export function perfilConfigurado(): boolean {
   return Boolean(CLIENT_ID && CLIENT_SECRET);
 }
 
+// Sem cliente OAuth proprio (GOOGLE_PERFIL_CLIENT_ID), o sistema usa o
+// cliente do Google Ads, que e do tipo "app para computador". Esse tipo so
+// aceita retorno para o proprio computador (loopback): depois de autorizar,
+// o navegador cai numa pagina que nao abre, e o admin cola o endereco dela
+// na tela de autorizacao. Com cliente Web proprio, o retorno e direto.
+export const MODO_COLAR = !process.env.GOOGLE_PERFIL_CLIENT_ID;
+const RETORNO_LOOPBACK = 'http://127.0.0.1:8765/';
+
 export function redirectUri(origem: string): string {
+  if (MODO_COLAR) return RETORNO_LOOPBACK;
   const base = (process.env.NEXT_PUBLIC_APP_URL || origem).replace(/\/$/, '');
   return `${base}/api/google-perfil/callback`;
 }
